@@ -188,6 +188,27 @@ func (r *kbShareRepository) ListSharedKBsForTenant(ctx context.Context, tenantID
 	return shares, nil
 }
 
+// HasSharedKBFromTenant applies the same visibility rules as
+// ListSharedKBsForTenant, narrowed to one source tenant and without loading rows.
+func (r *kbShareRepository) HasSharedKBFromTenant(
+	ctx context.Context, memberTenantID, sourceTenantID uint64,
+) (bool, error) {
+	var ids []string
+	err := r.db.WithContext(ctx).Model(&types.KnowledgeBaseShare{}).
+		Joins("JOIN knowledge_bases ON knowledge_bases.id = kb_shares.knowledge_base_id AND knowledge_bases.deleted_at IS NULL").
+		Joins(kbShareSourceMemberJoin).
+		Joins("JOIN organization_tenant_members otm ON otm.organization_id = kb_shares.organization_id").
+		Joins("JOIN organizations ON organizations.id = kb_shares.organization_id AND organizations.deleted_at IS NULL").
+		Where("otm.tenant_id = ? AND kb_shares.source_tenant_id = ?", memberTenantID, sourceTenantID).
+		Where("kb_shares.deleted_at IS NULL").
+		Limit(1).
+		Pluck("kb_shares.id", &ids).Error
+	if err != nil {
+		return false, err
+	}
+	return len(ids) > 0, nil
+}
+
 // CountSharesByKnowledgeBaseID counts the number of organizations a knowledge base is shared with
 func (r *kbShareRepository) CountSharesByKnowledgeBaseID(ctx context.Context, kbID string) (int64, error) {
 	var count int64

@@ -60,10 +60,13 @@ func (s *tenantPolicyUserService) BuildLoginMemberships(context.Context, *types.
 type tenantPolicyTenantService struct {
 	interfaces.TenantService
 	createCalls int
+	created     *types.Tenant
 }
 
 func (s *tenantPolicyTenantService) CreateTenant(_ context.Context, tenant *types.Tenant) (*types.Tenant, error) {
 	s.createCalls++
+	copied := *tenant
+	s.created = &copied
 	tenant.ID = 99
 	return tenant, nil
 }
@@ -93,6 +96,176 @@ func TestCreateTenantRejectsRegularUserWhenSelfServiceDisabled(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), `"code":2005`) {
 		t.Fatalf("response missing typed disabled code: %s", w.Body.String())
+	}
+}
+
+func TestCreateTenantAllowsSelfServiceDedicatedMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tenants := &tenantPolicyTenantService{}
+	h := &TenantHandler{
+		service: tenants,
+		userService: &tenantPolicyUserService{user: &types.User{
+			ID: "regular-user", TenantID: 1,
+		}},
+		config:           &config.Config{Tenant: &config.TenantConfig{}},
+		systemSettingSvc: &tenantPolicySettingService{enabled: true},
+	}
+	r := gin.New()
+	r.Use(tenantPolicyErrorCapture())
+	r.POST("/tenants", h.CreateTenant)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/tenants",
+		bytes.NewBufferString(`{"name":"dedicated","knowledge_data_plane_mode":"dedicated"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if tenants.created == nil {
+		t.Fatal("tenant was not created")
+	}
+	if tenants.created.KnowledgeDataPlaneMode != types.KnowledgeDataPlaneDedicated {
+		t.Fatalf("tenant mode = %q, want dedicated", tenants.created.KnowledgeDataPlaneMode)
+	}
+	if !strings.Contains(w.Body.String(), `"knowledge_data_plane_mode":"dedicated"`) {
+		t.Fatalf("response missing dedicated mode: %s", w.Body.String())
+	}
+}
+
+func TestCreateTenantUsesAccountDefaultDataPlaneMode(t *testing.T) {
+	dedicated := types.KnowledgeDataPlaneDedicated
+	for _, tc := range []struct {
+		name     string
+		body     string
+		expected types.KnowledgeDataPlaneMode
+	}{
+		{name: "inherits account default", body: `{"name":"inherited"}`, expected: dedicated},
+		{
+			name:     "explicit request overrides default",
+			body:     `{"name":"explicit","knowledge_data_plane_mode":"shared"}`,
+			expected: types.KnowledgeDataPlaneShared,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			tenants := &tenantPolicyTenantService{}
+			h := &TenantHandler{
+				service: tenants,
+				userService: &tenantPolicyUserService{user: &types.User{
+					ID:          "regular-user",
+					TenantID:    1,
+					Preferences: types.UserPreferences{DefaultKnowledgeDataPlaneMode: &dedicated},
+				}},
+				config:           &config.Config{Tenant: &config.TenantConfig{}},
+				systemSettingSvc: &tenantPolicySettingService{enabled: true},
+			}
+			r := gin.New()
+			r.Use(tenantPolicyErrorCapture())
+			r.POST("/tenants", h.CreateTenant)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/tenants", bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusCreated {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			if tenants.created == nil || tenants.created.KnowledgeDataPlaneMode != tc.expected {
+				t.Fatalf("created tenant = %+v, want %q mode", tenants.created, tc.expected)
+			}
+		})
+	}
+}
+
+func TestCreateTenantRejectsInvalidKnowledgeDataPlaneMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tenants := &tenantPolicyTenantService{}
+	h := &TenantHandler{
+		service: tenants,
+		userService: &tenantPolicyUserService{user: &types.User{
+			ID: "regular-user", TenantID: 1,
+		}},
+		config:           &config.Config{Tenant: &config.TenantConfig{}},
+		systemSettingSvc: &tenantPolicySettingService{enabled: true},
+	}
+	r := gin.New()
+	r.Use(tenantPolicyErrorCapture())
+	r.POST("/tenants", h.CreateTenant)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/tenants",
+		bytes.NewBufferString(`{"name":"bad","knowledge_data_plane_mode":"bogus"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if tenants.createCalls != 0 {
+		t.Fatalf("CreateTenant called %d times, want 0", tenants.createCalls)
+	}
+}
+
+func TestCreateTenantAdminAllowsDedicatedWithoutConnectionConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tenants := &tenantPolicyTenantService{}
+	h := &TenantHandler{
+		service: tenants,
+		userService: &tenantPolicyUserService{user: &types.User{
+			ID:                  "super-user",
+			TenantID:            1,
+			CanAccessAllTenants: true,
+		}},
+		config:           &config.Config{Tenant: &config.TenantConfig{}},
+		systemSettingSvc: &tenantPolicySettingService{enabled: false},
+	}
+	r := gin.New()
+	r.Use(errorCapture())
+	r.POST("/tenants", h.CreateTenant)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/tenants",
+		bytes.NewBufferString(`{"name":"admin-dedicated","knowledge_data_plane_mode":"dedicated"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if tenants.created == nil || tenants.created.KnowledgeDataPlaneMode != types.KnowledgeDataPlaneDedicated {
+		t.Fatalf("created tenant = %+v, want dedicated mode", tenants.created)
+	}
+	if !strings.Contains(w.Body.String(), `"knowledge_data_plane_mode":"dedicated"`) {
+		t.Fatalf("response missing dedicated mode: %s", w.Body.String())
+	}
+}
+
+func TestCreateTenantAdminRejectsInvalidKnowledgeDataPlaneMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tenants := &tenantPolicyTenantService{}
+	h := &TenantHandler{
+		service: tenants,
+		userService: &tenantPolicyUserService{user: &types.User{
+			ID:                  "super-user",
+			TenantID:            1,
+			CanAccessAllTenants: true,
+		}},
+		config:           &config.Config{Tenant: &config.TenantConfig{}},
+		systemSettingSvc: &tenantPolicySettingService{enabled: false},
+	}
+	r := gin.New()
+	r.Use(errorCapture())
+	r.POST("/tenants", h.CreateTenant)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/tenants",
+		bytes.NewBufferString(`{"name":"admin-bad","knowledge_data_plane_mode":"bogus"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if tenants.createCalls != 0 {
+		t.Fatalf("CreateTenant called %d times, want 0", tenants.createCalls)
 	}
 }
 

@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS knowledges (
     knowledge_base_id      VARCHAR(64) NOT NULL,
     parse_status           VARCHAR(32) NOT NULL,
     pending_subtasks_count INTEGER NOT NULL DEFAULT 0,
+    parse_attempt          INTEGER NOT NULL DEFAULT 0,
     error_message          TEXT,
     processed_at           DATETIME,
     updated_at             DATETIME,

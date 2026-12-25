@@ -23,10 +23,11 @@ func (r *taskPendingOpsRepository) ReserveWikiAttempt(
 	c types.WikiProgressClaim,
 	limit int,
 ) (count int, allowed bool, err error) {
-	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err := lockWikiProgressClaims(tx, []types.WikiProgressClaim{c}, true); err != nil {
-			return err
-		}
+	lock, err := newWikiClaimLock([]types.WikiProgressClaim{c})
+	if err != nil {
+		return 0, false, err
+	}
+	steps := append(lock.ownerSteps(), lock.claimStep(func(tx *gorm.DB) error {
 		if _, err := wikiSourceAttemptSnapshot(tx, c, false); err != nil {
 			return err
 		}
@@ -71,7 +72,8 @@ func (r *taskPendingOpsRepository) ReserveWikiAttempt(
 				Attempts:        count,
 			},
 		).Error
-	})
+	}))
+	err = runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 	return
 }
 
@@ -83,11 +85,13 @@ func (r *taskPendingOpsRepository) ReserveWikiPage(
 	limit int,
 	correction bool,
 ) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		_, pages, err := lockWikiPageProgress(tx, commit)
-		if err != nil {
-			return err
-		}
+	lock, err := newWikiPageLock(commit)
+	if err != nil {
+		return err
+	}
+	steps := lock.pageSteps(commit.Slug, func(
+		control *gorm.DB, _ []types.WikiProgressClaim, pages []types.WikiIngestPageProgress,
+	) error {
 		for _, p := range pages {
 			if p.Applied {
 				return types.ErrWikiProgressAlreadyApplied
@@ -96,12 +100,13 @@ func (r *taskPendingOpsRepository) ReserveWikiPage(
 				return types.ErrWikiPageBudget
 			}
 			fields := map[string]any{"attempts": p.Attempts + 1, "correction": p.Correction || correction}
-			if err := tx.Model(&p).Updates(fields).Error; err != nil {
+			if err := control.Model(&p).Updates(fields).Error; err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	return runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 }
 
 // Only actual provider requests reach here (cache hits do not). A shared
@@ -346,4 +351,33 @@ func (r *taskPendingOpsRepository) DeferWikiLock(
 		return tx.Model(row).Updates(map[string]any{"claimed_at": nil, "fail_count": attempts}).Error
 	})
 	return deferred, err
+}
+
+// DeleteWikiIngestResults removes the durable ledger rows of the given
+// documents. The ledger is control-plane state, so the delete runs on the
+// control handle even when the documents themselves live on a dedicated
+// knowledge plane.
+func (r *taskPendingOpsRepository) DeleteWikiIngestResults(
+	ctx context.Context, tenantID uint64, knowledgeIDs []string,
+) error {
+	if len(knowledgeIDs) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).
+		Where("tenant_id = ? AND knowledge_id IN ?", tenantID, knowledgeIDs).
+		Delete(&types.WikiIngestResult{}).Error
+}
+
+// DeleteWikiIngestResultsByKnowledgeBase removes every ledger row of one
+// knowledge base. Both fields are required so a malformed lifecycle call can
+// never turn into an unbounded delete.
+func (r *taskPendingOpsRepository) DeleteWikiIngestResultsByKnowledgeBase(
+	ctx context.Context, tenantID uint64, kbID string,
+) error {
+	if kbID == "" {
+		return errors.New("wiki ingest results: knowledge base id is required")
+	}
+	return r.db.WithContext(ctx).
+		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, kbID).
+		Delete(&types.WikiIngestResult{}).Error
 }

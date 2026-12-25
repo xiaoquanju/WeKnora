@@ -3,26 +3,47 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/Tencent/WeKnora/internal/database/dialect"
+	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
 )
 
 // DocumentProgressService joins existing durable state for the system task console.
+//
+// Documents live on the knowledge plane while knowledge bases, workspaces,
+// spans, queue rows and the dead-letter archive live on the control plane, so
+// no statement here may reference both sides. Each plane is read on its own and
+// the two results are combined in memory.
 type DocumentProgressService struct {
-	db   *gorm.DB
-	task interfaces.TaskEnqueuer
+	// db is the control-plane handle: knowledge bases, tenants, spans, pending
+	// ops and dead letters.
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
+	task   interfaces.TaskEnqueuer
 }
 
 // NewDocumentProgressService uses the existing queue and processing tables without a separate progress store.
 func NewDocumentProgressService(db *gorm.DB, task interfaces.TaskEnqueuer) *DocumentProgressService {
 	return &DocumentProgressService{db: db, task: task}
+}
+
+// NewDocumentProgressServiceWithRouter reads documents from the knowledge plane
+// each tenant owns. A nil router keeps every tenant on the control-plane
+// database.
+func NewDocumentProgressServiceWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter, task interfaces.TaskEnqueuer,
+) *DocumentProgressService {
+	return &DocumentProgressService{db: db, router: router, task: task}
 }
 
 // DocumentProgressFilter selects documents independently of the live Redis queues.
@@ -93,118 +114,398 @@ type DocumentProgressDetail struct {
 	HasMoreFailures bool              `json:"has_more_failures"`
 }
 
-const documentAttemptSQL = `(SELECT COALESCE(MAX(a.attempt),0)
- FROM knowledge_processing_spans a WHERE a.knowledge_id=k.id)`
-
-func (s *DocumentProgressService) jsonText(column, key string) string {
-	if dialect.IsSQLite(s.db) {
-		return "json_extract(" + column + ",'$." + key + "')"
-	}
-	return column + "->>'" + key + "'"
-}
-
-func (s *DocumentProgressService) pendingSQL() string {
-	attempt := s.jsonText("p.payload", "attempt")
-	return `p.task_type='wiki:ingest' AND p.scope='knowledge_base' AND p.op='ingest'
-		AND p.tenant_id=k.tenant_id AND p.scope_id=k.knowledge_base_id AND p.dedup_key=k.id
-		AND ` + s.jsonText("p.payload", "knowledge_id") + `=k.id
-		AND ` + s.jsonText("p.payload", "op") + `='ingest'
-		AND (COALESCE(CAST(` + attempt + ` AS TEXT),'0') IN ('0',CAST(` + documentAttemptSQL + ` AS TEXT)))`
-}
-
-func documentFailureSQL() string {
-	return `d.tenant_id=k.tenant_id AND
-		((d.scope='knowledge_base' AND d.scope_id=k.knowledge_base_id AND d.related_id=k.id)
-		OR (d.scope='knowledge' AND d.scope_id=k.id))`
-}
-
-func (s *DocumentProgressService) currentWikiFailureSQL() string {
-	attempt := s.jsonText("d.payload", "attempt")
-	return documentFailureSQL() + ` AND d.task_type='wiki:ingest' AND (
-		COALESCE(CAST(` + attempt + ` AS TEXT),'0')=CAST(` + documentAttemptSQL + ` AS TEXT)
-		OR (COALESCE(CAST(` + attempt + ` AS TEXT),'0')='0' AND (
-			` + documentAttemptSQL + `=0
-			OR NOT EXISTS(SELECT 1 FROM knowledge_processing_spans sa
-				WHERE sa.knowledge_id=k.id AND sa.attempt=` + documentAttemptSQL + `
-				AND sa.started_at IS NOT NULL AND sa.started_at>d.failed_at)
-		))
-	)`
-}
-
-func (s *DocumentProgressService) wikiAutoGenerateSQL() string {
-	enabled := "COALESCE(CAST(" + s.jsonText("kb.indexing_strategy", "wiki_enabled") +
-		" AS TEXT), 'false') IN ('true','1')"
-	var autoGen string
-	if dialect.IsSQLite(s.db) {
-		autoGen = "CASE WHEN kb.wiki_config IS NULL OR TRIM(kb.wiki_config)='' THEN 'true' " +
-			"ELSE COALESCE(CAST(json_extract(kb.wiki_config,'$.auto_generate') AS TEXT), 'true') " +
-			"END NOT IN ('false','0')"
-	} else {
-		autoGen = "COALESCE(CAST(" + s.jsonText("kb.wiki_config", "auto_generate") +
-			" AS TEXT), 'true') NOT IN ('false','0')"
-	}
-	return "(" + enabled + " AND " + autoGen + ")"
-}
+// documentProgressTypes are the document kinds the console lists.
+var documentProgressTypes = []string{"file", "url", "file_url", "manual", "passage"}
 
 func escapeLikePattern(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
 }
 
-func (s *DocumentProgressService) query(ctx context.Context, f DocumentProgressFilter) *gorm.DB {
-	wikiEnabled := s.wikiAutoGenerateSQL()
-	pending := "EXISTS(SELECT 1 FROM task_pending_ops p WHERE " + s.pendingSQL() + ")"
-	wikiSpan := `s.knowledge_id=k.id AND s.attempt=` + documentAttemptSQL + ` AND s.name='postprocess.wiki'
-		AND s.id=(SELECT MAX(w.id) FROM knowledge_processing_spans w
-		WHERE w.knowledge_id=k.id AND w.attempt=s.attempt AND w.name='postprocess.wiki')`
-	done := `EXISTS(SELECT 1 FROM knowledge_processing_spans s WHERE ` + wikiSpan + ` AND s.status IN ('done','skipped')
-		AND NOT EXISTS(SELECT 1 FROM task_dead_letters d WHERE ` + s.currentWikiFailureSQL() + `
-		AND d.failed_at>COALESCE(s.finished_at,s.updated_at)))`
-	failed := `EXISTS(SELECT 1 FROM knowledge_processing_spans s WHERE ` + wikiSpan + ` AND s.status='failed') OR
-		EXISTS(SELECT 1 FROM task_dead_letters d WHERE ` + s.currentWikiFailureSQL() + `)`
-	q := s.db.WithContext(ctx).Table("knowledges k").
-		Joins("JOIN knowledge_bases kb ON kb.id=k.knowledge_base_id AND kb.tenant_id=k.tenant_id").
-		Joins("JOIN tenants t ON t.id=k.tenant_id").
-		Where("k.deleted_at IS NULL AND kb.deleted_at IS NULL AND t.deleted_at IS NULL").
-		Where("k.type IN ?", []string{"file", "url", "file_url", "manual", "passage"})
-	if f.KnowledgeBaseID != "" {
-		q = q.Where("kb.id=?", f.KnowledgeBaseID)
-	}
-	if search := strings.ToLower(strings.TrimSpace(f.Search)); search != "" {
-		pattern := "%" + escapeLikePattern(search) + "%"
-		q = q.Where(
-			`LOWER(k.title) LIKE ? ESCAPE '\' OR LOWER(k.file_name) LIKE ? ESCAPE '\' `+
-				`OR LOWER(kb.name) LIKE ? ESCAPE '\'`,
-			pattern, pattern, pattern)
-	}
-	switch f.Status {
-	case "unfinished":
-		q = q.Where(
-			"k.parse_status IN ? OR (k.parse_status IN ? AND "+wikiEnabled+" AND ("+pending+" OR NOT "+done+"))",
-			[]string{
-				types.ParseStatusPending, types.ParseStatusProcessing,
-				types.ParseStatusFinalizing, types.ParseStatusFailed,
-			},
-			[]string{types.ParseStatusCompleted, types.ParseStatusFinalizing})
-	case "failed":
-		q = q.Where(
-			"k.parse_status=? OR (k.parse_status IN ? AND "+wikiEnabled+
-				" AND NOT "+pending+" AND NOT "+done+" AND ("+failed+"))",
-			types.ParseStatusFailed,
-			[]string{types.ParseStatusCompleted, types.ParseStatusFinalizing})
-	case "completed":
-		q = q.Where("k.parse_status=? AND (NOT "+wikiEnabled+" OR (NOT "+pending+" AND "+done+"))",
-			types.ParseStatusCompleted)
-	}
-	return q
+// progressDocumentRow is the knowledge-plane projection of one document.
+type progressDocumentRow struct {
+	ID              string    `gorm:"column:id"`
+	TenantID        uint64    `gorm:"column:tenant_id"`
+	KnowledgeBaseID string    `gorm:"column:knowledge_base_id"`
+	Title           string    `gorm:"column:title"`
+	FileName        string    `gorm:"column:file_name"`
+	ParseStatus     string    `gorm:"column:parse_status"`
+	UpdatedAt       time.Time `gorm:"column:updated_at"`
+	CreatedAt       time.Time `gorm:"column:created_at"`
 }
 
-// List reads current attempts and their queue state from one consistent database snapshot.
+// displayTitle reproduces the former `COALESCE(NULLIF(k.title, <empty>), k.file_name)`.
+func (r progressDocumentRow) displayTitle() string {
+	if r.Title != "" {
+		return r.Title
+	}
+	return r.FileName
+}
+
+// progressSpanRow is the control-plane projection of one span row.
+type progressSpanRow struct {
+	ID          int64      `gorm:"column:id"`
+	KnowledgeID string     `gorm:"column:knowledge_id"`
+	Attempt     int        `gorm:"column:attempt"`
+	Name        string     `gorm:"column:name"`
+	Kind        string     `gorm:"column:kind"`
+	Status      string     `gorm:"column:status"`
+	ErrorCode   string     `gorm:"column:error_code"`
+	StartedAt   *time.Time `gorm:"column:started_at"`
+	FinishedAt  *time.Time `gorm:"column:finished_at"`
+	UpdatedAt   time.Time  `gorm:"column:updated_at"`
+}
+
+// settledAt reproduces `COALESCE(s.finished_at, s.updated_at)`.
+func (s progressSpanRow) settledAt() time.Time {
+	if s.FinishedAt != nil {
+		return *s.FinishedAt
+	}
+	return s.UpdatedAt
+}
+
+// progressDocumentState is every control-plane fact one document's console view
+// is derived from. Each field used to be a correlated subquery of the single
+// cross-plane statement.
+type progressDocumentState struct {
+	kb          *types.KnowledgeBase
+	attempt     int
+	spans       []progressSpanRow
+	pendingOps  []types.TaskPendingOp
+	deadLetters []types.TaskDeadLetter
+}
+
+// progressOpPayload is the durable Wiki payload the console matches on.
+type progressOpPayload struct {
+	Op          string          `json:"op"`
+	KnowledgeID string          `json:"knowledge_id"`
+	Attempt     json.RawMessage `json:"attempt"`
+}
+
+// payloadAttemptText reproduces `COALESCE(CAST(json_extract(payload,'$.attempt')
+// AS TEXT),'0')`: a missing or null field reads as "0", a number or string
+// keeps its textual form.
+func payloadAttemptText(raw json.RawMessage) string {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || text == "null" {
+		return "0"
+	}
+	if strings.HasPrefix(text, `"`) {
+		var decoded string
+		if err := json.Unmarshal(raw, &decoded); err == nil {
+			return decoded
+		}
+		return "0"
+	}
+	return text
+}
+
+func decodeProgressPayload(raw []byte) progressOpPayload {
+	var payload progressOpPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return progressOpPayload{}
+	}
+	return payload
+}
+
+// matchesFailure reproduces documentFailureSQL for one document.
+func matchesFailure(doc progressDocumentRow, letter types.TaskDeadLetter) bool {
+	if letter.TenantID != doc.TenantID {
+		return false
+	}
+	if letter.Scope == types.TaskScopeKnowledgeBase {
+		return letter.ScopeID == doc.KnowledgeBaseID && letter.RelatedID == doc.ID
+	}
+	if letter.Scope == types.TaskScopeKnowledge {
+		return letter.ScopeID == doc.ID
+	}
+	return false
+}
+
+// matchesPending reproduces pendingSQL for one document at its current attempt.
+func matchesPending(doc progressDocumentRow, op types.TaskPendingOp, attempt int) bool {
+	if op.TaskType != types.TypeWikiIngest || op.Scope != types.TaskScopeKnowledgeBase || op.Op != "ingest" {
+		return false
+	}
+	if op.TenantID != doc.TenantID || op.ScopeID != doc.KnowledgeBaseID || op.DedupKey != doc.ID {
+		return false
+	}
+	payload := decodeProgressPayload(op.Payload)
+	if payload.KnowledgeID != doc.ID || payload.Op != "ingest" {
+		return false
+	}
+	attemptText := payloadAttemptText(payload.Attempt)
+	return attemptText == "0" || attemptText == strconv.Itoa(attempt)
+}
+
+// currentWikiFailures reproduces currentWikiFailureSQL: the archived Wiki
+// failures that belong to the document's current parse generation.
+func (s *progressDocumentState) currentWikiFailures(doc progressDocumentRow) []types.TaskDeadLetter {
+	var out []types.TaskDeadLetter
+	attemptText := strconv.Itoa(s.attempt)
+	for _, letter := range s.deadLetters {
+		if !matchesFailure(doc, letter) || letter.TaskType != types.TypeWikiIngest {
+			continue
+		}
+		payloadAttempt := payloadAttemptText(decodeProgressPayload(letter.Payload).Attempt)
+		if payloadAttempt == attemptText {
+			out = append(out, letter)
+			continue
+		}
+		if payloadAttempt != "0" {
+			continue
+		}
+		if s.attempt == 0 {
+			out = append(out, letter)
+			continue
+		}
+		// A legacy entry without an attempt only counts while nothing of the
+		// current attempt started after it failed.
+		superseded := false
+		for _, span := range s.spans {
+			if span.Attempt != s.attempt || span.StartedAt == nil {
+				continue
+			}
+			if span.StartedAt.After(letter.FailedAt) {
+				superseded = true
+				break
+			}
+		}
+		if !superseded {
+			out = append(out, letter)
+		}
+	}
+	return out
+}
+
+// wikiSpan returns the latest postprocess.wiki span of the current attempt.
+func (s *progressDocumentState) wikiSpan() *progressSpanRow {
+	var latest *progressSpanRow
+	for i := range s.spans {
+		span := s.spans[i]
+		if span.Attempt != s.attempt || span.Name != "postprocess.wiki" {
+			continue
+		}
+		if latest == nil || span.ID > latest.ID {
+			copied := span
+			latest = &copied
+		}
+	}
+	return latest
+}
+
+// done reproduces the former `done` predicate.
+func (s *progressDocumentState) done(doc progressDocumentRow) bool {
+	span := s.wikiSpan()
+	if span == nil {
+		return false
+	}
+	if span.Status != types.SpanStatusDone && span.Status != types.SpanStatusSkipped {
+		return false
+	}
+	settled := span.settledAt()
+	for _, letter := range s.currentWikiFailures(doc) {
+		if letter.FailedAt.After(settled) {
+			return false
+		}
+	}
+	return true
+}
+
+// failed reproduces the former `failed` predicate.
+func (s *progressDocumentState) failed(doc progressDocumentRow) bool {
+	if span := s.wikiSpan(); span != nil && span.Status == types.SpanStatusFailed {
+		return true
+	}
+	return len(s.currentWikiFailures(doc)) > 0
+}
+
+// pending reproduces the former `pending` predicate.
+func (s *progressDocumentState) pending(doc progressDocumentRow) bool {
+	for _, op := range s.pendingOps {
+		if matchesPending(doc, op, s.attempt) {
+			return true
+		}
+	}
+	return false
+}
+
+// stages reproduces the former stage projection: the latest span per name of
+// the current attempt, in insertion order.
+func (s *progressDocumentState) stages() []progressSpanRow {
+	latest := make(map[string]progressSpanRow)
+	for _, span := range s.spans {
+		if span.Attempt != s.attempt {
+			continue
+		}
+		if span.Kind != types.SpanKindStage && span.Name != "postprocess.wiki" {
+			continue
+		}
+		if current, ok := latest[span.Name]; !ok || span.ID > current.ID {
+			latest[span.Name] = span
+		}
+	}
+	out := make([]progressSpanRow, 0, len(latest))
+	for _, span := range latest {
+		out = append(out, span)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// failureCount reproduces the former failure_count subquery.
+func (s *progressDocumentState) failureCount(doc progressDocumentRow) int64 {
+	var count int64
+	for _, letter := range s.deadLetters {
+		if matchesFailure(doc, letter) {
+			count++
+		}
+	}
+	return count
+}
+
+// archivedWikiFailure reproduces the console's "current failure" override: a
+// current-generation archive entry that no settled Wiki span of this attempt
+// postdates.
+func (s *progressDocumentState) archivedWikiFailure(doc progressDocumentRow) bool {
+	failures := s.currentWikiFailures(doc)
+	if len(failures) == 0 {
+		return false
+	}
+	for _, letter := range failures {
+		settled := false
+		for _, span := range s.spans {
+			if span.Attempt != s.attempt || span.Name != "postprocess.wiki" {
+				continue
+			}
+			if span.Status != types.SpanStatusDone && span.Status != types.SpanStatusSkipped {
+				continue
+			}
+			if !span.settledAt().Before(letter.FailedAt) {
+				settled = true
+				break
+			}
+		}
+		if !settled {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingSummary is the durable Wiki queue projection of one document.
+type pendingSummary struct {
+	pending int64
+	retries int
+	claimed bool
+}
+
+// pendingState reproduces the former pending aggregate: the matching op rows
+// and whether any op for the same key is currently claimed.
+func (s *progressDocumentState) pendingState(doc progressDocumentRow, stale time.Time) pendingSummary {
+	var summary pendingSummary
+	for _, op := range s.pendingOps {
+		if matchesPending(doc, op, s.attempt) {
+			summary.pending++
+			if op.FailCount > summary.retries {
+				summary.retries = op.FailCount
+			}
+			if op.ClaimedAt != nil && !op.ClaimedAt.Before(stale) {
+				summary.claimed = true
+			}
+		}
+		if op.TaskType != types.TypeWikiIngest || op.Scope != types.TaskScopeKnowledgeBase {
+			continue
+		}
+		if op.TenantID != doc.TenantID || op.ScopeID != doc.KnowledgeBaseID || op.DedupKey != doc.ID {
+			continue
+		}
+		if op.ClaimedAt != nil && !op.ClaimedAt.Before(stale) {
+			summary.claimed = true
+		}
+	}
+	return summary
+}
+
+// hasClaimedOp reports whether any op for this document's key is claimed, which
+// StartWiki refuses to race.
+func (s *progressDocumentState) hasClaimedOp(doc progressDocumentRow, stale time.Time) bool {
+	for _, op := range s.pendingOps {
+		if op.TaskType != types.TypeWikiIngest || op.Scope != types.TaskScopeKnowledgeBase {
+			continue
+		}
+		if op.TenantID != doc.TenantID || op.ScopeID != doc.KnowledgeBaseID || op.DedupKey != doc.ID {
+			continue
+		}
+		if op.ClaimedAt != nil && !op.ClaimedAt.Before(stale) {
+			return true
+		}
+	}
+	return false
+}
+
+// anchorOpID reproduces `MIN(p.id)` over the matching pending rows.
+func (s *progressDocumentState) anchorOpID(doc progressDocumentRow) (int64, bool) {
+	var anchor int64
+	found := false
+	for _, op := range s.pendingOps {
+		if !matchesPending(doc, op, s.attempt) {
+			continue
+		}
+		if !found || op.ID < anchor {
+			anchor, found = op.ID, true
+		}
+	}
+	return anchor, found
+}
+
+// statusMatches reproduces the former status WHERE clauses. The parse-status
+// arm is pushed down to the knowledge plane; the Wiki arms need control-plane
+// state and are evaluated here.
+func (s *progressDocumentState) statusMatches(doc progressDocumentRow, status string) bool {
+	wikiEnabled := s.kb != nil && s.kb.IsWikiAutoGenerateEnabled()
+	pending := s.pending(doc)
+	done := s.done(doc)
+	switch status {
+	case "unfinished":
+		switch doc.ParseStatus {
+		case types.ParseStatusPending, types.ParseStatusProcessing,
+			types.ParseStatusFinalizing, types.ParseStatusFailed:
+			return true
+		}
+		if doc.ParseStatus != types.ParseStatusCompleted && doc.ParseStatus != types.ParseStatusFinalizing {
+			return false
+		}
+		return wikiEnabled && (pending || !done)
+	case "failed":
+		if doc.ParseStatus == types.ParseStatusFailed {
+			return true
+		}
+		if doc.ParseStatus != types.ParseStatusCompleted && doc.ParseStatus != types.ParseStatusFinalizing {
+			return false
+		}
+		return wikiEnabled && !pending && !done && s.failed(doc)
+	case "completed":
+		if doc.ParseStatus != types.ParseStatusCompleted {
+			return false
+		}
+		return !wikiEnabled || (!pending && done)
+	}
+	return true
+}
+
+// List reads current attempts and their queue state.
 func (s *DocumentProgressService) List(
 	ctx context.Context, f DocumentProgressFilter,
 ) (*DocumentProgressResponse, error) {
 	if !f.Valid() {
 		return nil, errors.New("invalid document progress filter")
+	}
+	// A single-plane deployment still reads one consistent snapshot. With a
+	// router the documents may live in another database, which no transaction
+	// can span, so each plane is read on its own.
+	if s.router != nil {
+		return s.list(ctx, f, "")
 	}
 	var result *DocumentProgressResponse
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -217,139 +518,330 @@ func (s *DocumentProgressService) List(
 	return result, err
 }
 
+// documents reads the candidate documents of every knowledge plane. Only the
+// predicates that need no control-plane row are pushed down.
+func (s *DocumentProgressService) documents(
+	ctx context.Context, f DocumentProgressFilter, id string,
+) ([]progressDocumentRow, error) {
+	search := strings.ToLower(strings.TrimSpace(f.Search))
+	var pattern string
+	var matchedKBs []string
+	if search != "" {
+		pattern = "%" + escapeLikePattern(search) + "%"
+		// The knowledge-base name lives on the control plane, so its matches
+		// are resolved first and then pushed down as an ID set.
+		if err := s.db.WithContext(ctx).Model(&types.KnowledgeBase{}).
+			Where(`LOWER(name) LIKE ? ESCAPE '\'`, pattern).
+			Pluck("id", &matchedKBs).Error; err != nil {
+			return nil, err
+		}
+	}
+	planes, err := apprepo.DataPlanes(ctx, s.router, s.db)
+	if err != nil {
+		return nil, err
+	}
+	var rows []progressDocumentRow
+	for _, plane := range planes {
+		if !plane.Usable() {
+			// Skipping an unresolvable plane would silently drop that tenant's
+			// documents from the console, which reads as "no documents at all".
+			// Fail the request instead so the operator sees the real problem.
+			if plane.Err != nil {
+				return nil, fmt.Errorf("knowledge plane of tenant %d is unavailable: %w", plane.TenantID, plane.Err)
+			}
+			return nil, fmt.Errorf("knowledge plane of tenant %d is unavailable", plane.TenantID)
+		}
+		q := plane.DB.WithContext(ctx).Model(&types.Knowledge{}).
+			Select("id, tenant_id, knowledge_base_id, title, file_name, parse_status, updated_at, created_at").
+			Where("type IN ?", documentProgressTypes)
+		if plane.Dedicated() {
+			q = q.Where("tenant_id = ?", plane.TenantID)
+		}
+		if f.KnowledgeBaseID != "" {
+			q = q.Where("knowledge_base_id = ?", f.KnowledgeBaseID)
+		}
+		if id != "" {
+			q = q.Where("id = ?", id)
+		}
+		if search != "" {
+			// One parenthesised predicate: GORM would otherwise OR the
+			// knowledge-base arm against every earlier AND clause.
+			if len(matchedKBs) > 0 {
+				q = q.Where(`(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(file_name) LIKE ? ESCAPE '\'`+
+					` OR knowledge_base_id IN ?)`, pattern, pattern, matchedKBs)
+			} else {
+				q = q.Where(`(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(file_name) LIKE ? ESCAPE '\')`,
+					pattern, pattern)
+			}
+		}
+		switch f.Status {
+		case "unfinished":
+			q = q.Where("parse_status IN ?", []string{
+				types.ParseStatusPending, types.ParseStatusProcessing,
+				types.ParseStatusFinalizing, types.ParseStatusFailed,
+				types.ParseStatusCompleted,
+			})
+		case "failed":
+			q = q.Where("parse_status IN ?", []string{
+				types.ParseStatusFailed, types.ParseStatusCompleted, types.ParseStatusFinalizing,
+			})
+		case "completed":
+			q = q.Where("parse_status = ?", types.ParseStatusCompleted)
+		}
+		var planeRows []progressDocumentRow
+		if err := q.Find(&planeRows).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, planeRows...)
+	}
+	return rows, nil
+}
+
+// loadStates resolves every control-plane fact the console needs for the given
+// documents. Documents whose knowledge base or workspace is gone are dropped,
+// reproducing the former inner joins.
+func (s *DocumentProgressService) loadStates(
+	ctx context.Context, docs []progressDocumentRow,
+) (map[string]*progressDocumentState, error) {
+	states := make(map[string]*progressDocumentState, len(docs))
+	if len(docs) == 0 {
+		return states, nil
+	}
+	ids := make([]string, 0, len(docs))
+	kbIDs := make([]string, 0, len(docs))
+	tenantIDs := make([]uint64, 0, len(docs))
+	seenKB := make(map[string]struct{}, len(docs))
+	seenTenant := make(map[uint64]struct{}, len(docs))
+	for _, doc := range docs {
+		states[doc.ID] = &progressDocumentState{}
+		ids = append(ids, doc.ID)
+		if _, ok := seenKB[doc.KnowledgeBaseID]; !ok {
+			seenKB[doc.KnowledgeBaseID] = struct{}{}
+			kbIDs = append(kbIDs, doc.KnowledgeBaseID)
+		}
+		if _, ok := seenTenant[doc.TenantID]; !ok {
+			seenTenant[doc.TenantID] = struct{}{}
+			tenantIDs = append(tenantIDs, doc.TenantID)
+		}
+	}
+
+	control := s.db.WithContext(ctx)
+
+	var kbs []types.KnowledgeBase
+	if err := control.Select("id, tenant_id, name, indexing_strategy, wiki_config").
+		Where("id IN ?", kbIDs).Find(&kbs).Error; err != nil {
+		return nil, err
+	}
+	kbByID := make(map[string]*types.KnowledgeBase, len(kbs))
+	for i := range kbs {
+		kbByID[kbs[i].ID] = &kbs[i]
+	}
+
+	var tenants []types.Tenant
+	if err := control.Select("id").Where("id IN ?", tenantIDs).Find(&tenants).Error; err != nil {
+		return nil, err
+	}
+	aliveTenants := make(map[uint64]struct{}, len(tenants))
+	for _, tenant := range tenants {
+		aliveTenants[tenant.ID] = struct{}{}
+	}
+
+	type attemptRow struct {
+		KnowledgeID string `gorm:"column:knowledge_id"`
+		Attempt     int    `gorm:"column:attempt"`
+	}
+	var attempts []attemptRow
+	if err := control.Model(&types.KnowledgeProcessingSpan{}).
+		Select("knowledge_id, MAX(attempt) AS attempt").
+		Where("knowledge_id IN ?", ids).
+		Group("knowledge_id").Scan(&attempts).Error; err != nil {
+		return nil, err
+	}
+	attemptValues := make([]int, 0, len(attempts))
+	for _, row := range attempts {
+		if state, ok := states[row.KnowledgeID]; ok {
+			state.attempt = row.Attempt
+		}
+		attemptValues = append(attemptValues, row.Attempt)
+	}
+
+	if len(attemptValues) > 0 {
+		var spans []progressSpanRow
+		if err := control.Model(&types.KnowledgeProcessingSpan{}).
+			Select("id, knowledge_id, attempt, name, kind, status, error_code, started_at, finished_at, updated_at").
+			Where("knowledge_id IN ? AND attempt IN ?", ids, attemptValues).
+			Order("id ASC").Find(&spans).Error; err != nil {
+			return nil, err
+		}
+		for _, span := range spans {
+			state, ok := states[span.KnowledgeID]
+			if !ok || span.Attempt != state.attempt {
+				continue
+			}
+			state.spans = append(state.spans, span)
+		}
+	}
+
+	var ops []types.TaskPendingOp
+	if err := control.Model(&types.TaskPendingOp{}).
+		Where("task_type = ? AND scope = ? AND dedup_key IN ?",
+			types.TypeWikiIngest, types.TaskScopeKnowledgeBase, ids).
+		Find(&ops).Error; err != nil {
+		return nil, err
+	}
+	for _, op := range ops {
+		if state, ok := states[op.DedupKey]; ok {
+			state.pendingOps = append(state.pendingOps, op)
+		}
+	}
+
+	var letters []types.TaskDeadLetter
+	if err := control.Model(&types.TaskDeadLetter{}).
+		Where("(scope = ? AND related_id IN ?) OR (scope = ? AND scope_id IN ?)",
+			types.TaskScopeKnowledgeBase, ids, types.TaskScopeKnowledge, ids).
+		Find(&letters).Error; err != nil {
+		return nil, err
+	}
+	docByID := make(map[string]progressDocumentRow, len(docs))
+	for _, doc := range docs {
+		docByID[doc.ID] = doc
+	}
+	for _, letter := range letters {
+		// documentFailureSQL keys a KB-scoped entry on related_id and a
+		// knowledge-scoped entry on scope_id, so the candidate document is
+		// resolved by that column instead of scanning every row.
+		key := letter.RelatedID
+		if letter.Scope == types.TaskScopeKnowledge {
+			key = letter.ScopeID
+		}
+		doc, ok := docByID[key]
+		if !ok || !matchesFailure(doc, letter) {
+			continue
+		}
+		if state, ok := states[doc.ID]; ok {
+			state.deadLetters = append(state.deadLetters, letter)
+		}
+	}
+
+	// The former inner joins dropped documents whose knowledge base or
+	// workspace no longer exists, and required the KB to belong to the same
+	// workspace as the document.
+	for _, doc := range docs {
+		state := states[doc.ID]
+		kb, ok := kbByID[doc.KnowledgeBaseID]
+		if !ok || kb.TenantID != doc.TenantID {
+			delete(states, doc.ID)
+			continue
+		}
+		if _, alive := aliveTenants[doc.TenantID]; !alive {
+			delete(states, doc.ID)
+			continue
+		}
+		state.kb = kb
+	}
+	return states, nil
+}
+
 func (s *DocumentProgressService) list(
 	ctx context.Context, f DocumentProgressFilter, id string,
 ) (*DocumentProgressResponse, error) {
 	result := &DocumentProgressResponse{Documents: []DocumentProgress{}, Page: f.Page, PageSize: f.PageSize}
-	q := s.query(ctx, f)
-	if id != "" {
-		q = q.Where("k.id=?", id)
-	}
-	if err := q.Count(&result.Total).Error; err != nil {
+	docs, err := s.documents(ctx, f, id)
+	if err != nil {
 		return nil, err
 	}
-	selectSQL := `k.id,k.tenant_id,k.knowledge_base_id,kb.name AS knowledge_base_name,
-		COALESCE(NULLIF(k.title,''),k.file_name) AS title,k.parse_status,k.updated_at,
- ` + documentAttemptSQL + ` AS attempt,
-		(SELECT COUNT(*) FROM task_dead_letters d WHERE ` + documentFailureSQL() + `) AS failure_count`
-	if err := q.Select(selectSQL).Order("k.created_at DESC,k.id DESC").
-		Offset((f.Page - 1) * f.PageSize).Limit(f.PageSize).Scan(&result.Documents).Error; err != nil {
+	states, err := s.loadStates(ctx, docs)
+	if err != nil {
 		return nil, err
 	}
-	if len(result.Documents) == 0 {
+	matched := make([]progressDocumentRow, 0, len(docs))
+	for _, doc := range docs {
+		state, ok := states[doc.ID]
+		if !ok || !state.statusMatches(doc, f.Status) {
+			continue
+		}
+		matched = append(matched, doc)
+	}
+	result.Total = int64(len(matched))
+	// The status filter and both totals depend on control-plane rows, so
+	// ordering and pagination happen after the two sides are combined.
+	sort.SliceStable(matched, func(i, j int) bool {
+		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+			return matched[i].CreatedAt.After(matched[j].CreatedAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	offset := (f.Page - 1) * f.PageSize
+	if offset < 0 || offset >= len(matched) {
 		return result, nil
 	}
-	ids := make([]string, 0, len(result.Documents))
-	kbIDSet := make(map[string]struct{}, len(result.Documents))
-	kbIDs := make([]string, 0, len(result.Documents))
-	byID := make(map[string]*DocumentProgress, len(result.Documents))
-	for i := range result.Documents {
-		d := &result.Documents[i]
-		ids = append(ids, d.ID)
-		if _, seen := kbIDSet[d.KnowledgeBaseID]; !seen {
-			kbIDSet[d.KnowledgeBaseID] = struct{}{}
-			kbIDs = append(kbIDs, d.KnowledgeBaseID)
+	end := offset + f.PageSize
+	if end > len(matched) {
+		end = len(matched)
+	}
+	stale := time.Now().UTC().Add(-wikiClaimLifetime())
+	for _, doc := range matched[offset:end] {
+		state := states[doc.ID]
+		d := DocumentProgress{
+			ID:                doc.ID,
+			TenantID:          doc.TenantID,
+			KnowledgeBaseID:   doc.KnowledgeBaseID,
+			KnowledgeBaseName: state.kb.Name,
+			Title:             doc.displayTitle(),
+			ParseStatus:       doc.ParseStatus,
+			UpdatedAt:         doc.UpdatedAt,
+			Attempt:           state.attempt,
+			FailureCount:      state.failureCount(doc),
+			Stages:            []DocumentStageProgress{},
+			IngestionStatus:   doc.ParseStatus,
+			WikiStatus:        "not_started",
 		}
-		byID[d.ID] = d
-		d.Stages = []DocumentStageProgress{}
-		d.IngestionStatus = d.ParseStatus
-		if d.ParseStatus == types.ParseStatusCompleted || d.ParseStatus == types.ParseStatusFinalizing {
+		if doc.ParseStatus == types.ParseStatusCompleted || doc.ParseStatus == types.ParseStatusFinalizing {
 			d.IngestionStatus = "ready"
 		}
-		d.WikiStatus = "not_started"
-	}
-	var kbs []types.KnowledgeBase
-	if err := s.db.WithContext(ctx).Select("id,indexing_strategy,wiki_config").
-		Where("id IN ?", kbIDs).Find(&kbs).Error; err != nil {
-		return nil, err
-	}
-	enabled := map[string]bool{}
-	for _, kb := range kbs {
-		enabled[kb.ID] = kb.IsWikiAutoGenerateEnabled()
-	}
-	for _, d := range byID {
-		d.wikiEnabled = enabled[d.KnowledgeBaseID]
+		d.wikiEnabled = state.kb.IsWikiAutoGenerateEnabled()
 		if !d.wikiEnabled {
 			d.WikiStatus = "disabled"
 		}
-	}
-	type stageRow struct {
-		KnowledgeID string
-		DocumentStageProgress
-	}
-	var stages []stageRow
-	latest := s.db.Model(&types.KnowledgeProcessingSpan{}).Select("MAX(id)").
-		Where("knowledge_id IN ? AND (kind=? OR name=?)", ids, types.SpanKindStage, "postprocess.wiki").
-		Group("knowledge_id,attempt,name")
-	if err := s.db.WithContext(ctx).Table("knowledge_processing_spans s").
-		Select("s.knowledge_id,s.name,s.status,s.error_code,s.finished_at").Where("s.id IN (?)", latest).
-		Where(`s.attempt=(SELECT MAX(a.attempt) FROM knowledge_processing_spans a
- WHERE a.knowledge_id=s.knowledge_id)`).
-		Order("s.id ASC").Scan(&stages).Error; err != nil {
-		return nil, err
-	}
-	for _, st := range stages {
-		d := byID[st.KnowledgeID]
-		d.Stages = append(d.Stages, st.DocumentStageProgress)
-		if st.Name == "postprocess.wiki" && d.wikiEnabled {
-			switch st.Status {
-			case types.SpanStatusDone:
-				d.WikiStatus = "completed"
-			case types.SpanStatusSkipped:
-				d.WikiStatus = "skipped"
-			case types.SpanStatusFailed:
-				d.WikiStatus = "failed"
-			case types.SpanStatusRunning:
-				d.WikiStatus = "processing"
+		for _, stage := range state.stages() {
+			d.Stages = append(d.Stages, DocumentStageProgress{
+				Name:       stage.Name,
+				Status:     stage.Status,
+				ErrorCode:  stage.ErrorCode,
+				FinishedAt: stage.FinishedAt,
+			})
+			if stage.Name == "postprocess.wiki" && d.wikiEnabled {
+				switch stage.Status {
+				case types.SpanStatusDone:
+					d.WikiStatus = "completed"
+				case types.SpanStatusSkipped:
+					d.WikiStatus = "skipped"
+				case types.SpanStatusFailed:
+					d.WikiStatus = "failed"
+				case types.SpanStatusRunning:
+					d.WikiStatus = "processing"
+				}
 			}
 		}
-	}
-	var failed []struct{ ID string }
-	if err := s.db.WithContext(ctx).Table("knowledges k").Select("k.id").
-		Joins("JOIN task_dead_letters d ON "+documentFailureSQL()).
-		Where("k.id IN ? AND ("+s.currentWikiFailureSQL()+")", ids).
-		Where(`NOT EXISTS(SELECT 1 FROM knowledge_processing_spans s WHERE s.knowledge_id=k.id
-   AND s.attempt=` + documentAttemptSQL + ` AND s.name='postprocess.wiki'
-   AND s.status IN ('done','skipped') AND COALESCE(s.finished_at,s.updated_at)>=d.failed_at)`).
-		Group("k.id").Scan(&failed).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range failed {
-		if d := byID[row.ID]; d.wikiEnabled {
+		if d.wikiEnabled && state.archivedWikiFailure(doc) {
 			d.WikiStatus = "failed"
 		}
-	}
-	var pending []struct {
-		ID      string
-		Pending int64
-		Retries int
-		Claimed int
-	}
-	stale := time.Now().UTC().Add(-wikiClaimLifetime())
-	if err := s.db.WithContext(ctx).Table("knowledges k").
-		Select(`k.id,COUNT(*) AS pending,MAX(p.fail_count) AS retries,
-			MAX(CASE WHEN p.claimed_at>=? OR EXISTS(SELECT 1 FROM task_pending_ops held
-			WHERE held.task_type=p.task_type AND held.scope=p.scope AND held.scope_id=p.scope_id
-			AND held.dedup_key=p.dedup_key AND held.claimed_at>=?) THEN 1 ELSE 0 END) AS claimed`, stale, stale).
-		Joins("JOIN task_pending_ops p ON "+s.pendingSQL()).
-		Where("k.id IN ?", ids).Group("k.id").Scan(&pending).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range pending {
-		d := byID[row.ID]
-		d.WikiPending, d.WikiRetries = row.Pending, row.Retries
-		if !d.wikiEnabled {
-			continue
+		pending := state.pendingState(doc, stale)
+		if pending.pending > 0 {
+			d.WikiPending, d.WikiRetries = pending.pending, pending.retries
+			if d.wikiEnabled {
+				d.WikiStatus = "queued"
+				if pending.retries > 0 {
+					d.WikiStatus = "retrying"
+				}
+				if pending.claimed {
+					d.WikiStatus = "processing"
+				}
+				d.CanStart = s.task != nil && !pending.claimed &&
+					(doc.ParseStatus == types.ParseStatusCompleted || doc.ParseStatus == types.ParseStatusFinalizing)
+			}
 		}
-		d.WikiStatus = "queued"
-		if row.Retries > 0 {
-			d.WikiStatus = "retrying"
-		}
-		if row.Claimed > 0 {
-			d.WikiStatus = "processing"
-		}
-		d.CanStart = s.task != nil && row.Claimed == 0 &&
-			(d.ParseStatus == types.ParseStatusCompleted || d.ParseStatus == types.ParseStatusFinalizing)
+		result.Documents = append(result.Documents, d)
 	}
 	return result, nil
 }
@@ -360,6 +852,9 @@ func (s *DocumentProgressService) Detail(ctx context.Context, id string) (*Docum
 		return nil, errors.New("invalid knowledge ID")
 	}
 	var result *DocumentProgressDetail
+	if s.router != nil {
+		return s.detail(ctx, id)
+	}
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		reader := *s
 		reader.db = tx
@@ -378,12 +873,24 @@ func (s *DocumentProgressService) detail(ctx context.Context, id string) (*Docum
 	if len(page.Documents) == 0 {
 		return nil, gorm.ErrRecordNotFound
 	}
-	result := &DocumentProgressDetail{Document: page.Documents[0], Failures: []DocumentFailure{}}
-	if err := s.db.WithContext(ctx).Table("task_dead_letters d").
-		Select("d.id,d.task_type,SUBSTR(d.last_error,1,2048) AS last_error,d.fail_count,d.failed_at").
-		Joins("JOIN knowledges k ON "+documentFailureSQL()).Where("k.id=?", id).
-		Order("d.failed_at DESC,d.id DESC").Limit(51).Scan(&result.Failures).Error; err != nil {
+	doc := page.Documents[0]
+	result := &DocumentProgressDetail{Document: doc, Failures: []DocumentFailure{}}
+	var letters []types.TaskDeadLetter
+	if err := s.db.WithContext(ctx).Model(&types.TaskDeadLetter{}).
+		Where("tenant_id = ? AND ((scope = ? AND scope_id = ? AND related_id = ?) OR (scope = ? AND scope_id = ?))",
+			doc.TenantID, types.TaskScopeKnowledgeBase, doc.KnowledgeBaseID, id,
+			types.TaskScopeKnowledge, id).
+		Order("failed_at DESC, id DESC").Limit(51).Find(&letters).Error; err != nil {
 		return nil, err
+	}
+	for _, letter := range letters {
+		result.Failures = append(result.Failures, DocumentFailure{
+			ID:        letter.ID,
+			TaskType:  letter.TaskType,
+			LastError: truncateRunes(letter.LastError, 2048),
+			FailCount: letter.FailCount,
+			FailedAt:  letter.FailedAt,
+		})
 	}
 	result.HasMoreFailures = len(result.Failures) > 50
 	if result.HasMoreFailures {

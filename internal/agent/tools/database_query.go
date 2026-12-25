@@ -8,6 +8,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"gorm.io/gorm"
 )
@@ -86,6 +87,7 @@ Join knowledge bases and documents:
 - DO NOT include tenant_id in WHERE clause - it's automatically added
 - DO NOT include deleted_at filtering manually unless needed - default query already enforces deleted_at IS NULL
 - Only SELECT queries are allowed
+- knowledge_bases cannot be joined with knowledges/chunks in one statement - query them separately
 - Limit results with LIMIT clause for better performance
 - Use appropriate JOINs when querying across tables
 - All timestamps are in UTC with time zone`,
@@ -101,15 +103,130 @@ type DatabaseQueryTool struct {
 	BaseTool
 	db            *gorm.DB
 	searchTargets types.SearchTargets
+	router        interfaces.DataPlaneRouter
 }
 
 // NewDatabaseQueryTool creates a new database query tool
 func NewDatabaseQueryTool(db *gorm.DB, searchTargets types.SearchTargets) *DatabaseQueryTool {
+	return NewDatabaseQueryToolWithRouter(db, searchTargets, nil)
+}
+
+// NewDatabaseQueryToolWithRouter creates a tool that reads knowledge rows from
+// the data plane that owns them. A nil router keeps every tenant on db.
+func NewDatabaseQueryToolWithRouter(
+	db *gorm.DB, searchTargets types.SearchTargets, router interfaces.DataPlaneRouter,
+) *DatabaseQueryTool {
 	return &DatabaseQueryTool{
 		BaseTool:      databaseQueryTool,
 		db:            db,
 		searchTargets: searchTargets,
+		router:        router,
 	}
+}
+
+// controlPlaneQueryTables stay on the control-plane database for every tenant.
+var controlPlaneQueryTables = map[string]bool{
+	"knowledge_bases": true,
+}
+
+// knowledgePlaneQueryTables live on the knowledge data plane, which a dedicated
+// tenant keeps in its own database. knowledge_tag_relations is never written by
+// the model: the tag-scoped search filter injects it.
+var knowledgePlaneQueryTables = map[string]bool{
+	"knowledges":              true,
+	"chunks":                  true,
+	"knowledge_tag_relations": true,
+}
+
+// errCrossPlaneQuery rejects a statement that would have to join two databases.
+var errCrossPlaneQuery = fmt.Errorf(
+	"knowledge_bases cannot be joined with knowledges/chunks: they are stored in different databases; " +
+		"query them separately",
+)
+
+// errMultiPlaneScope rejects a scope whose knowledge bases span several planes.
+var errMultiPlaneScope = fmt.Errorf(
+	"the authorized knowledge bases are stored in different databases; narrow the scope to one knowledge plane",
+)
+
+// resolvePlane picks the database a validated query must run against.
+//
+// The model writes plain SQL, so routing cannot be pushed into the statement:
+// the referenced tables decide which plane owns the rows. A statement that
+// mixes control-plane and knowledge-plane tables is rejected instead of being
+// run against one database where half of its sources do not exist.
+func (t *DatabaseQueryTool) resolvePlane(
+	ctx context.Context, sqlQuery string, tenantID uint64,
+) (*gorm.DB, error) {
+	if t.router == nil {
+		return t.db, nil
+	}
+	parsed := utils.ParseSQL(sqlQuery)
+	if parsed.ParseError != "" {
+		return nil, fmt.Errorf("cannot resolve the knowledge plane for this query: %s", parsed.ParseError)
+	}
+	needControl, needKnowledge := false, false
+	for _, name := range parsed.TableNames {
+		table := strings.ToLower(name)
+		switch {
+		case controlPlaneQueryTables[table]:
+			needControl = true
+		case knowledgePlaneQueryTables[table]:
+			needKnowledge = true
+		default:
+			return nil, fmt.Errorf("table %q is not available to this tool", name)
+		}
+	}
+	if needControl && needKnowledge {
+		return nil, errCrossPlaneQuery
+	}
+	if !needKnowledge {
+		return t.db, nil
+	}
+	owner, err := t.knowledgePlaneOwner(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if owner == 0 {
+		return t.db, nil
+	}
+	return t.router.ForTenant(ctx, owner)
+}
+
+// knowledgePlaneOwner returns the single dedicated tenant whose plane holds
+// every authorized knowledge base, or 0 when they all live on the control
+// plane. Scopes owned by different planes cannot be answered by one statement.
+func (t *DatabaseQueryTool) knowledgePlaneOwner(ctx context.Context, tenantID uint64) (uint64, error) {
+	scopes := searchScopesFromTargets(t.searchTargets)
+	if len(scopes) == 0 {
+		return 0, fmt.Errorf("no effective Agent knowledge scope is available")
+	}
+	var owner uint64
+	resolved := false
+	for _, scope := range scopes {
+		scopeTenant := scope.TenantID
+		if scopeTenant == 0 {
+			scopeTenant = tenantID
+		}
+		planeOwner := uint64(0)
+		if scopeTenant != 0 {
+			mode, err := t.router.Mode(ctx, scopeTenant)
+			if err != nil {
+				return 0, fmt.Errorf("resolve knowledge plane for tenant %d: %w", scopeTenant, err)
+			}
+			if mode == types.KnowledgeDataPlaneDedicated {
+				planeOwner = scopeTenant
+			}
+		}
+		if !resolved {
+			owner, resolved = planeOwner, true
+			continue
+		}
+		if planeOwner != owner {
+			return 0, errMultiPlaneScope
+		}
+	}
+	return owner, nil
 }
 
 // Execute executes the database query tool
@@ -158,9 +275,19 @@ func (t *DatabaseQueryTool) Execute(ctx context.Context, args json.RawMessage) (
 	logger.Infof(ctx, "Executing secured SQL query - original: %s, secured: %s, tenant_id: %d",
 		input.SQL, securedSQL, tenantID)
 
+	// Resolve the plane that owns the referenced tables before executing.
+	plane, err := t.resolvePlane(ctx, input.SQL, tenantID)
+	if err != nil {
+		logger.Errorf(ctx, "[Tool][DatabaseQuery] Knowledge plane resolution failed: %v", err)
+		return &types.ToolResult{
+			Success: false,
+			Error:   fmt.Sprintf("Query cannot be routed to a knowledge plane: %v", err),
+		}, err
+	}
+
 	// Execute the query
 	logger.Infof(ctx, "[Tool][DatabaseQuery] Executing query against database...")
-	rows, err := t.db.WithContext(ctx).Raw(securedSQL).Rows()
+	rows, err := plane.WithContext(ctx).Raw(securedSQL).Rows()
 	if err != nil {
 		logger.Errorf(ctx, "[Tool][DatabaseQuery] Query execution failed: %v", err)
 		return &types.ToolResult{

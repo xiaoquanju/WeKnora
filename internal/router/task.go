@@ -55,6 +55,9 @@ type AsynqTaskParams struct {
 	SpanTracker          service.SpanTracker
 	ResourceCleaner      interfaces.ResourceCleaner `optional:"true"`
 	Controller           *AsynqController           `optional:"true"`
+	// SystemSettings resolves the per-tenant parse fairness cap; nil falls
+	// back to the automatic default.
+	SystemSettings interfaces.SystemSettingService `optional:"true"`
 }
 
 // AsynqController coordinates non-blocking dequeue stop (called immediately on
@@ -182,6 +185,9 @@ func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
 	if errors.Is(e, service.ErrWikiIngestConcurrent) {
 		return wikiIngestRetryDelay
 	}
+	if errors.Is(e, ErrParseThrottled) {
+		return parseFairnessDelay(activeParseLimiter.Load(), t)
+	}
 	return asynq.DefaultRetryDelayFunc(n, e, t)
 }
 
@@ -207,6 +213,7 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
 			Concurrency:     concurrency,
 			Queues:          queues,
 			RetryDelayFunc:  asynqRetryDelayFunc,
+			IsFailure:       asynqIsFailure,
 			ShutdownTimeout: asynqShutdownTimeout,
 		},
 	)
@@ -348,7 +355,11 @@ func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 	// Create a new mux and register all handlers
 	mux := asynq.NewServeMux()
 
-	// Install the dead-letter middleware FIRST so it sees the raw error
+	// Parse fairness goes outermost: a deferred parse task never executed, so
+	// the dead-letter, tracing and span layers below must not observe it.
+	mux.Use(tenantParseFairnessMiddleware(installParseLimiter(params.SystemSettings)))
+
+	// Install the dead-letter middleware next so it sees the raw error
 	// returned by the handler, before any other middleware that might
 	// transform it. The middleware records one task_dead_letters row per
 	// task that exhausts its retry budget — operators can then SQL-query

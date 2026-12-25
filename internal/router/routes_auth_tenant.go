@@ -321,6 +321,7 @@ func RegisterSystemAdminRoutes(
 	r *gin.RouterGroup,
 	handler *handler.SystemHandler,
 	auditLogHandler *handler.AuditLogHandler,
+	dataPlaneAdmin *DataPlaneAdminHandlers,
 	g *rbacGuards,
 ) {
 	// Apply SystemAdmin() at the group level — every route below inherits
@@ -346,6 +347,13 @@ func RegisterSystemAdminRoutes(
 		adminRoutes.DELETE("/api-keys/:key_id", handler.DeletePlatformAPIKey)
 
 		adminRoutes.GET("/settings-summary", handler.ListSystemSettingSummaries)
+
+		// Dedicated knowledge data plane status and provisioning. SystemAdmin
+		// only: the connection config carries encrypted credentials.
+		if dataPlaneAdmin != nil {
+			adminRoutes.GET("/tenants/:id/data-plane", dataPlaneAdmin.GetDataPlaneStatus)
+			adminRoutes.PUT("/tenants/:id/data-plane", dataPlaneAdmin.UpdateDataPlaneStatus)
+		}
 
 		// P1: platform-wide system settings (DB-backed runtime tunables).
 		// Reads return raw model rows / arrays (no `gin.H{"data":...}`

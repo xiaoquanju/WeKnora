@@ -73,3 +73,28 @@ func TestBrowserPreferenceAPIExposesDefaultAndUpdatesCurrentUser(t *testing.T) {
 	require.NotEmpty(t, c.Errors)
 	require.Empty(t, users.updatedUser, "invalid input must not reach the preference service")
 }
+
+func TestUpdateMyPreferencesDefaultDataPlaneMode(t *testing.T) {
+	users := &browserPreferencesUserService{}
+	h := &AuthHandler{userService: users, configInfo: &config.Config{Tenant: &config.TenantConfig{}}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("PUT", "/auth/me/preferences", strings.NewReader(
+		`{"default_knowledge_data_plane_mode":"dedicated"}`,
+	))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.UpdateMyPreferences(c)
+	require.Empty(t, c.Errors)
+	require.Equal(t, "current-user", users.updatedUser)
+	require.NotNil(t, users.patch.DefaultKnowledgeDataPlaneMode)
+	require.Equal(t, types.KnowledgeDataPlaneDedicated, *users.patch.DefaultKnowledgeDataPlaneMode)
+
+	users.updatedUser = ""
+	c, _ = gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("PUT", "/auth/me/preferences", strings.NewReader(
+		`{"default_knowledge_data_plane_mode":"bogus"}`,
+	))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.UpdateMyPreferences(c)
+	require.NotEmpty(t, c.Errors)
+	require.Empty(t, users.updatedUser, "invalid mode must not reach the preference service")
+}

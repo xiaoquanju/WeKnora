@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/Tencent/WeKnora/internal/database/dialect"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -29,7 +30,8 @@ var ErrWikiPageConflict = errors.New("wiki page version conflict")
 
 // wikiPageRepository implements the WikiPageRepository interface
 type wikiPageRepository struct {
-	db *gorm.DB
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
 }
 
 // NewWikiPageRepository creates a new wiki page repository
@@ -37,8 +39,56 @@ func NewWikiPageRepository(db *gorm.DB) interfaces.WikiPageRepository {
 	return &wikiPageRepository{db: db}
 }
 
-func (r *wikiPageRepository) wikiCategoryRankOrder() string {
-	if dialect.IsSQLite(r.db) {
+// NewWikiPageRepositoryWithRouter creates a data-plane-aware wiki repository.
+// Most wiki methods key by knowledge_base_id/slug, so the handle is selected
+// by the tenant that owns the knowledge base, never by the request context.
+func NewWikiPageRepositoryWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter,
+) interfaces.WikiPageRepository {
+	return &wikiPageRepository{db: db, router: router}
+}
+
+// dbForKB routes by the owner of kbID, so a KB shared from another tenant and
+// a worker without a tenant in ctx both reach the plane that holds the rows.
+func (r *wikiPageRepository) dbForKB(ctx context.Context, kbID string) *gorm.DB {
+	return dbForKnowledgeBaseSession(ctx, r.router, r.db, kbID)
+}
+
+// dbForTenant resolves the plane for a call that already knows its tenant
+// (recorded on the row or passed by the caller). Without one it routes by the
+// knowledge base, never by the request context.
+func (r *wikiPageRepository) dbForTenant(ctx context.Context, tenantID uint64, kbID string) *gorm.DB {
+	if tenantID == 0 {
+		return r.dbForKB(ctx, kbID)
+	}
+	return dbForTenantSession(ctx, r.router, r.db, tenantID)
+}
+
+// wikiTenantID is the tenant whose plane receives a new row: the one recorded
+// on the row, or else the owner of its knowledge base.
+func (r *wikiPageRepository) wikiTenantID(ctx context.Context, tenantID uint64, kbID string) (uint64, error) {
+	if tenantID != 0 || r.router == nil {
+		return tenantID, nil
+	}
+	_, owner, err := r.router.ForKnowledgeBase(ctx, kbID)
+	if errors.Is(err, interfaces.ErrDataPlaneTenantNotReachable) {
+		// Answer like a missing knowledge base, as every other KB-routed
+		// call does, instead of disclosing that the KB's tenant exists.
+		return 0, gorm.ErrRecordNotFound
+	}
+	return owner, err
+}
+
+// dbForPageID resolves the plane from a routable page / folder / revision /
+// issue ID. A legacy UUID carries no tenant and can only belong to a shared
+// tenant (a dedicated plane only ever stores routable IDs), so it stays on the
+// control plane.
+func (r *wikiPageRepository) dbForPageID(ctx context.Context, id string) *gorm.DB {
+	return dbForIDSession(ctx, r.router, r.db, id, dataplaneid.WikiPage)
+}
+
+func (r *wikiPageRepository) wikiCategoryRankOrder(db *gorm.DB) string {
+	if dialect.IsSQLite(db) {
 		return "CASE WHEN COALESCE(json_array_length(category_path), 0) > 0 THEN 0 ELSE 1 END ASC"
 	}
 	return "CASE WHEN COALESCE(jsonb_array_length(category_path), 0) > 0 THEN 0 ELSE 1 END ASC"
@@ -72,7 +122,7 @@ func (r *wikiPageRepository) applyWikiPageListOrder(query *gorm.DB, sortBy, sort
 	col := wikiPageListSortColumn(sortBy)
 	desc := sortOrder != "asc"
 	if col.Name == "wiki_path" {
-		return query.Order(r.wikiCategoryRankOrder()).
+		return query.Order(r.wikiCategoryRankOrder(query)).
 			Order(clause.OrderByColumn{Column: col, Desc: desc}).
 			Order(clause.OrderByColumn{Column: clause.Column{Name: "sort_order"}}).
 			Order(clause.OrderByColumn{Column: clause.Column{Name: "title"}})
@@ -80,8 +130,8 @@ func (r *wikiPageRepository) applyWikiPageListOrder(query *gorm.DB, sortBy, sort
 	return query.Order(clause.OrderByColumn{Column: col, Desc: desc})
 }
 
-func (r *wikiPageRepository) wikiEmptyInLinksPredicate() string {
-	if dialect.IsSQLite(r.db) {
+func (r *wikiPageRepository) wikiEmptyInLinksPredicate(db *gorm.DB) string {
+	if dialect.IsSQLite(db) {
 		return "(in_links IS NULL OR json_array_length(in_links) = 0)"
 	}
 	// in_links is a json column (gorm:"type:json") and PostgreSQL defines no
@@ -109,35 +159,46 @@ func (r *wikiPageRepository) Create(ctx context.Context, page *types.WikiPage) e
 		})
 	}
 	originalSnapshot := page.ProgressSnapshot
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Keep the mainline KB guard and snapshot refresh in the same create transaction.
-		// Progress writes already lock and validate their owners before writing receipts.
-		if err := assertWikiKnowledgeBaseActive(tx, page); err != nil {
-			return err
-		}
-		if err := tx.Create(page).Error; err != nil {
-			return err
-		}
-		if page.ContributionVersion > 0 {
-			// Renaming creates a new page ID. Copy only from the verified
-			// old incarnation, never from display fields sent by clients.
-			source, ok := types.WikiPageWriteSnapshotFromContext(ctx)
-			if !ok || source.ID == page.ID || source.TenantID != page.TenantID ||
-				source.KnowledgeBaseID != page.KnowledgeBaseID ||
-				source.ContributionVersion != page.ContributionVersion {
-				return ErrWikiPageConflict
-			}
-			if err := checkWikiPageWriteSnapshot(tx, source); err != nil {
+	// knowledge_bases lives on the control plane while the page row lives on the
+	// knowledge plane. A shared tenant keeps the guard and the insert in one
+	// transaction, exactly as before; a dedicated tenant cannot join the two
+	// databases, so it validates on the control handle first and the insert
+	// then runs in its own data-plane transaction.
+	tenantID, err := r.wikiTenantID(ctx, page.TenantID, page.KnowledgeBaseID)
+	if err != nil {
+		return err
+	}
+	err = runPlaneSteps(ctx, r.router, r.db, tenantID,
+		controlStep(func(control *gorm.DB) error {
+			return assertWikiKnowledgeBaseActive(control, page)
+		}),
+		dataStep(func(data *gorm.DB) error {
+			if err := data.Create(page).Error; err != nil {
 				return err
 			}
-			if err := tx.Exec("INSERT INTO wiki_page_contributions (page_id,knowledge_id,content,chunk_refs) "+
-				"SELECT ?,knowledge_id,content,chunk_refs FROM wiki_page_contributions WHERE page_id=?",
-				page.ID, source.ID).Error; err != nil {
-				return err
+			if page.ContributionVersion > 0 {
+				// Renaming creates a new page ID. Copy only from the verified
+				// old incarnation, never from display fields sent by clients.
+				// Both incarnations and their contributions live on this plane.
+				source, ok := types.WikiPageWriteSnapshotFromContext(ctx)
+				if !ok || source.ID == page.ID || source.TenantID != page.TenantID ||
+					source.KnowledgeBaseID != page.KnowledgeBaseID ||
+					source.ContributionVersion != page.ContributionVersion {
+					return ErrWikiPageConflict
+				}
+				if err := checkWikiPageWriteSnapshot(data, source); err != nil {
+					return err
+				}
+				if err := data.Exec("INSERT INTO wiki_page_contributions (page_id,knowledge_id,content,chunk_refs) "+
+					"SELECT ?,knowledge_id,content,chunk_refs FROM wiki_page_contributions WHERE page_id=?",
+					page.ID, source.ID).Error; err != nil {
+					return err
+				}
 			}
-		}
-		return refreshWikiPageProgressSnapshot(tx, page)
-	})
+			// Snapshot refresh reads wiki_pages, so it stays in the data-plane tx.
+			return refreshWikiPageProgressSnapshot(data, page)
+		}),
+	)
 	if err != nil {
 		page.ProgressSnapshot = originalSnapshot
 	}
@@ -216,7 +277,7 @@ func assertWikiKnowledgeBaseActive(tx *gorm.DB, page *types.WikiPage) error {
 // map call *did* write empty status — one inconsistent half-update. The map
 // covers every column UpdatePage mutates, so no UpdateMeta chaser is needed.
 func (r *wikiPageRepository) Update(ctx context.Context, page *types.WikiPage) error {
-	return updateWikiPageRow(r.db.WithContext(ctx), page)
+	return updateWikiPageRow(r.dbForTenant(ctx, page.TenantID, page.KnowledgeBaseID), page)
 }
 
 // UpdateWithRevision snapshots the version being superseded and applies the
@@ -251,7 +312,7 @@ func (r *wikiPageRepository) UpdateWithRevision(
 	if types.WikiPageProgressCommitFromContext(ctx) != nil {
 		return r.withWikiPageProgressWrite(ctx, page, false, write)
 	}
-	return r.db.WithContext(ctx).Transaction(write)
+	return r.dbForTenant(ctx, page.TenantID, page.KnowledgeBaseID).Transaction(write)
 }
 
 // updateWikiPageRow performs the versioned page write on the given handle
@@ -317,7 +378,7 @@ const wikiRevisionListColumns = "id, tenant_id, knowledge_base_id, page_id, slug
 func (r *wikiPageRepository) ListRevisions(
 	ctx context.Context, kbID string, pageID string, limit int, offset int,
 ) ([]*types.WikiPageRevision, int64, error) {
-	base := r.db.WithContext(ctx).Model(&types.WikiPageRevision{}).
+	base := r.dbForPageID(ctx, pageID).Model(&types.WikiPageRevision{}).
 		Where("knowledge_base_id = ? AND page_id = ?", kbID, pageID)
 
 	var total int64
@@ -342,7 +403,7 @@ func (r *wikiPageRepository) GetRevision(
 	ctx context.Context, kbID string, pageID string, version int,
 ) (*types.WikiPageRevision, error) {
 	var rev types.WikiPageRevision
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForPageID(ctx, pageID).
 		Where("knowledge_base_id = ? AND page_id = ? AND version = ?", kbID, pageID, version).
 		First(&rev).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -360,7 +421,7 @@ func (r *wikiPageRepository) PruneRevisions(ctx context.Context, req types.WikiR
 	if req.PageID == "" {
 		return nil
 	}
-	db := r.db.WithContext(ctx)
+	db := r.dbForPageID(ctx, req.PageID)
 	if req.KeepFromVersion > 0 && len(req.PrunableSources) > 0 {
 		if err := db.
 			Where("page_id = ? AND version < ? AND edit_source IN ?",
@@ -387,7 +448,7 @@ func (r *wikiPageRepository) DeleteRevisionsByPage(ctx context.Context, pageID s
 	if pageID == "" {
 		return nil
 	}
-	return r.db.WithContext(ctx).
+	return r.dbForPageID(ctx, pageID).
 		Where("page_id = ?", pageID).
 		Delete(&types.WikiPageRevision{}).Error
 }
@@ -399,7 +460,7 @@ func (r *wikiPageRepository) DeleteRevisionsByPage(ctx context.Context, pageID s
 // pages appear as v2 on first view and confuse users who expect `version` to
 // correspond to the number of intentional revisions.
 func (r *wikiPageRepository) UpdateAutoLinkedContent(ctx context.Context, page *types.WikiPage) error {
-	result := r.db.WithContext(ctx).
+	result := r.dbForTenant(ctx, page.TenantID, page.KnowledgeBaseID).
 		Model(page).
 		Where("id = ?", page.ID).
 		Updates(map[string]interface{}{
@@ -429,9 +490,9 @@ func (r *wikiPageRepository) UpdateMeta(ctx context.Context, page *types.WikiPag
 		return r.withWikiPageProgressWrite(ctx, page, false, write)
 	}
 	if _, guarded := types.WikiPageWriteSnapshotFromContext(ctx); guarded {
-		return r.db.WithContext(ctx).Transaction(write)
+		return r.dbForTenant(ctx, page.TenantID, page.KnowledgeBaseID).Transaction(write)
 	}
-	return updateWikiPageMetaRow(r.db.WithContext(ctx), page)
+	return updateWikiPageMetaRow(r.dbForTenant(ctx, page.TenantID, page.KnowledgeBaseID), page)
 }
 
 // PublishDraftPage 只发布身份仍匹配的草稿，不能把调用方的旧元数据快照写回。
@@ -474,14 +535,22 @@ func (r *wikiPageRepository) PublishDraftPage(
 		}
 		return nil
 	}
-	db := r.db.WithContext(ctx)
+	db := r.dbForTenant(ctx, tenantID, kbID)
 	if guarded && publication.Claim != (types.WikiProgressClaim{}) {
-		return db.Transaction(func(tx *gorm.DB) error {
-			if err := lockWikiPublication(tx, publication); err != nil {
-				return err
-			}
-			return write(tx)
+		// 授权在控制面（归属、队列行、计划与回执），页面状态写在知识面。
+		// 共享租户仍然只有一个事务；独立租户先提交授权，再按回执版本 CAS 发布，
+		// 过期回执只会让 UPDATE 落空，不会发布读取之后的新草稿。
+		lock, err := newWikiPageLock(types.WikiPageProgressCommit{
+			Claims: []types.WikiProgressClaim{publication.Claim}, Slug: publication.Slug,
 		})
+		if err != nil {
+			return err
+		}
+		steps := append(lock.ownerSteps(), lock.claimStep(func(control *gorm.DB) error {
+			return authorizeWikiPublication(control, publication)
+		}))
+		steps = append(steps, dataStep(func(data *gorm.DB) error { return write(data) }))
+		return runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 	}
 	return write(db)
 }
@@ -530,7 +599,7 @@ func updateWikiPageMetaRow(db *gorm.DB, page *types.WikiPage) error {
 // GetByID retrieves a wiki page by its unique ID
 func (r *wikiPageRepository) GetByID(ctx context.Context, id string) (*types.WikiPage, error) {
 	var page types.WikiPage
-	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&page).Error; err != nil {
+	if err := r.dbForPageID(ctx, id).Where("id = ?", id).First(&page).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrWikiPageNotFound
 		}
@@ -547,7 +616,7 @@ func (r *wikiPageRepository) GetByID(ctx context.Context, id string) (*types.Wik
 // GetBySlug retrieves a wiki page by slug within a knowledge base
 func (r *wikiPageRepository) GetBySlug(ctx context.Context, kbID string, slug string) (*types.WikiPage, error) {
 	var page types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND slug = ?", kbID, slug).
 		First(&page).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -565,11 +634,12 @@ func (r *wikiPageRepository) GetBySlug(ctx context.Context, kbID string, slug st
 
 // List retrieves wiki pages with filtering and pagination
 func (r *wikiPageRepository) List(ctx context.Context, req *types.WikiPageListRequest) ([]*types.WikiPage, int64, error) {
-	query := r.db.WithContext(ctx).Model(&types.WikiPage{}).
+	db := r.dbForKB(ctx, req.KnowledgeBaseID)
+	query := db.Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ?", req.KnowledgeBaseID)
 
 	if req.SourceRef != "" {
-		predicate, args, err := r.wikiSourceRefsMatchPredicate([]string{req.SourceRef})
+		predicate, args, err := r.wikiSourceRefsMatchPredicate(db, []string{req.SourceRef})
 		if err != nil {
 			return nil, 0, err
 		}
@@ -615,7 +685,7 @@ func (r *wikiPageRepository) List(ctx context.Context, req *types.WikiPageListRe
 	}
 	if wantPath := types.TrimWikiFolderSegments(req.CategoryPath); len(wantPath) > 0 {
 		if encoded, err := json.Marshal([]string(wantPath)); err == nil {
-			switch dialect.Name(r.db) {
+			switch dialect.Name(query) {
 			case dialect.Postgres:
 				query = query.Where("category_path::jsonb = ?::jsonb", string(encoded))
 			case dialect.SQLite:
@@ -659,7 +729,7 @@ func (r *wikiPageRepository) List(ctx context.Context, req *types.WikiPageListRe
 // ListByType retrieves all wiki pages of a given type within a knowledge base
 func (r *wikiPageRepository) ListByType(ctx context.Context, kbID string, pageType string) ([]*types.WikiPage, error) {
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND page_type = ?", kbID, pageType).
 		Order("updated_at DESC").
 		Find(&pages).Error; err != nil {
@@ -694,7 +764,7 @@ func (r *wikiPageRepository) ListByTypeLight(
 		offset = 0
 	}
 
-	base := r.db.WithContext(ctx).
+	base := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ? AND page_type = ? AND status <> ?",
 			kbID, pageType, types.WikiPageStatusArchived)
@@ -710,7 +780,7 @@ func (r *wikiPageRepository) ListByTypeLight(
 	var entries []types.WikiIndexEntry
 	if err := base.
 		Select("slug", "title", "summary", "parent_slug", "category_path", "wiki_path", "depth", "sort_order").
-		Order(r.wikiCategoryRankOrder()).
+		Order(r.wikiCategoryRankOrder(base)).
 		Order("wiki_path ASC").
 		Order("sort_order ASC").
 		Order("title ASC").
@@ -744,7 +814,7 @@ const (
 // rows whose source_refs JSON array references any ID in kids, in either bare
 // ("kid") or titled ("kid|title") form. Empty IDs are skipped; when no valid
 // ID remains it returns an empty predicate so callers can short-circuit.
-func (r *wikiPageRepository) wikiSourceRefsMatchPredicate(kids []string) (string, []interface{}, error) {
+func (r *wikiPageRepository) wikiSourceRefsMatchPredicate(db *gorm.DB, kids []string) (string, []interface{}, error) {
 	unique := make([]string, 0, len(kids))
 	seen := make(map[string]struct{}, len(kids))
 	for _, kid := range kids {
@@ -762,7 +832,7 @@ func (r *wikiPageRepository) wikiSourceRefsMatchPredicate(kids []string) (string
 		return "", nil, nil
 	}
 
-	if dialect.IsSQLite(r.db) {
+	if dialect.IsSQLite(db) {
 		if len(unique) == 1 {
 			predicate := "EXISTS (SELECT 1 FROM json_each(" + sqliteSourceRefsArrayExpr + ") AS ref " +
 				"WHERE ref.type = 'text' AND (" + sqliteSourceRefKIDExpr + ") = ?)"
@@ -807,7 +877,7 @@ func (r *wikiPageRepository) wikiSourceRefsMatchPredicate(kids []string) (string
 func (r *wikiPageRepository) ListBySourceRef(
 	ctx context.Context, kbID string, sourceKnowledgeID string,
 ) ([]*types.WikiPage, error) {
-	predicate, args, err := r.wikiSourceRefsMatchPredicate([]string{sourceKnowledgeID})
+	predicate, args, err := r.wikiSourceRefsMatchPredicate(r.dbForKB(ctx, kbID), []string{sourceKnowledgeID})
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +886,7 @@ func (r *wikiPageRepository) ListBySourceRef(
 	}
 
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ?", kbID).
 		Where(predicate, args...).
 		Find(&pages).Error; err != nil {
@@ -838,7 +908,7 @@ func (r *wikiPageRepository) ListBySourceRef(
 func (r *wikiPageRepository) ListSlugsBySourceRef(
 	ctx context.Context, kbID string, sourceKnowledgeID string,
 ) ([]string, error) {
-	predicate, args, err := r.wikiSourceRefsMatchPredicate([]string{sourceKnowledgeID})
+	predicate, args, err := r.wikiSourceRefsMatchPredicate(r.dbForKB(ctx, kbID), []string{sourceKnowledgeID})
 	if err != nil {
 		return nil, err
 	}
@@ -847,7 +917,7 @@ func (r *wikiPageRepository) ListSlugsBySourceRef(
 	}
 
 	var slugs []string
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ?", kbID).
 		Where(predicate, args...).
@@ -874,7 +944,7 @@ func (r *wikiPageRepository) ListBySlugs(
 		return nil, nil
 	}
 	var rows []types.WikiPageLite
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("slug", "title", "page_type", "status", "aliases", "out_links").
 		Where("knowledge_base_id = ? AND slug IN ?", kbID, slugs).
@@ -903,7 +973,7 @@ func (r *wikiPageRepository) ListDistinctCategoryPaths(
 		maxPaths = 150
 	}
 	var paths []string
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiFolder{}).
 		Where("knowledge_base_id = ? AND path <> ?", kbID, "").
 		Order("path ASC").
@@ -934,12 +1004,15 @@ var ErrWikiFolderConflict = errors.New("wiki folder name conflict")
 var ErrWikiFolderNotEmpty = errors.New("wiki folder is not empty")
 
 func (r *wikiPageRepository) CreateFolder(ctx context.Context, folder *types.WikiFolder) error {
-	return r.db.WithContext(ctx).Create(folder).Error
+	if folder == nil {
+		return nil
+	}
+	return r.dbForTenant(ctx, folder.TenantID, folder.KnowledgeBaseID).Create(folder).Error
 }
 
 func (r *wikiPageRepository) GetFolderByID(ctx context.Context, kbID string, id string) (*types.WikiFolder, error) {
 	var folder types.WikiFolder
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForPageID(ctx, id).
 		Where("knowledge_base_id = ? AND id = ?", kbID, id).
 		First(&folder).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -954,7 +1027,7 @@ func (r *wikiPageRepository) GetChildFolderByName(
 	ctx context.Context, kbID string, parentID string, name string,
 ) (*types.WikiFolder, error) {
 	var folder types.WikiFolder
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND parent_id = ? AND name = ?", kbID, parentID, name).
 		First(&folder).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -969,7 +1042,7 @@ func (r *wikiPageRepository) ListChildFolders(
 	ctx context.Context, kbID string, parentID string,
 ) ([]*types.WikiFolder, error) {
 	var folders []*types.WikiFolder
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND parent_id = ?", kbID, parentID).
 		Order("sort_order ASC").
 		Order("name ASC").
@@ -981,7 +1054,7 @@ func (r *wikiPageRepository) ListChildFolders(
 
 func (r *wikiPageRepository) ListAllFolders(ctx context.Context, kbID string) ([]*types.WikiFolder, error) {
 	var folders []*types.WikiFolder
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ?", kbID).
 		Order("depth ASC").
 		Order("path ASC").
@@ -992,7 +1065,7 @@ func (r *wikiPageRepository) ListAllFolders(ctx context.Context, kbID string) ([
 }
 
 func (r *wikiPageRepository) UpdateFolder(ctx context.Context, folder *types.WikiFolder) error {
-	result := r.db.WithContext(ctx).
+	result := r.dbForTenant(ctx, folder.TenantID, folder.KnowledgeBaseID).
 		Model(&types.WikiFolder{}).
 		Where("id = ?", folder.ID).
 		Updates(map[string]interface{}{
@@ -1016,7 +1089,7 @@ func (r *wikiPageRepository) DeleteFolder(ctx context.Context, kbID string, id s
 	// Keep the emptiness test in the same SQL statement as the soft delete.
 	// A page move or child-folder create can race the service's earlier checks;
 	// a check-then-delete sequence would otherwise leave a dangling folder_id.
-	result := r.db.WithContext(ctx).Exec(`
+	result := r.dbForKB(ctx, kbID).Exec(`
 UPDATE wiki_folders
 SET deleted_at = ?
 WHERE knowledge_base_id = ? AND id = ? AND deleted_at IS NULL
@@ -1033,7 +1106,7 @@ WHERE knowledge_base_id = ? AND id = ? AND deleted_at IS NULL
 	}
 	if result.RowsAffected == 0 {
 		var count int64
-		if err := r.db.WithContext(ctx).Model(&types.WikiFolder{}).
+		if err := r.dbForKB(ctx, kbID).Model(&types.WikiFolder{}).
 			Where("knowledge_base_id = ? AND id = ?", kbID, id).Count(&count).Error; err != nil {
 			return err
 		}
@@ -1047,7 +1120,7 @@ WHERE knowledge_base_id = ? AND id = ? AND deleted_at IS NULL
 
 func (r *wikiPageRepository) CountPagesInFolder(ctx context.Context, kbID string, folderID string) (int64, error) {
 	var count int64
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ? AND folder_id = ? AND status <> ?",
 			kbID, folderID, types.WikiPageStatusArchived).
@@ -1065,7 +1138,7 @@ func (r *wikiPageRepository) CountPagesByFolder(
 		Cnt      int64
 	}
 	var rows []folderCount
-	q := r.db.WithContext(ctx).
+	q := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("folder_id, COUNT(*) as cnt").
 		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived)
@@ -1089,7 +1162,7 @@ func (r *wikiPageRepository) ListPagesByFolderIDs(
 		return nil, nil
 	}
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND folder_id IN ?", kbID, folderIDs).
 		Find(&pages).Error; err != nil {
 		return nil, err
@@ -1115,7 +1188,7 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 	kbID string,
 	kids []string,
 ) (map[string]string, error) {
-	predicate, args, err := r.wikiSourceRefsMatchPredicate(kids)
+	predicate, args, err := r.wikiSourceRefsMatchPredicate(r.dbForKB(ctx, kbID), kids)
 	if err != nil {
 		return nil, err
 	}
@@ -1129,7 +1202,7 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 	}
 
 	var rows []row
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("content", "source_refs").
 		Where("knowledge_base_id = ? AND page_type = ? AND status <> ?",
@@ -1180,7 +1253,7 @@ func (r *wikiPageRepository) ExistsSlugs(
 		return nil, nil
 	}
 	var live []string
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ? AND slug IN ? AND status <> ?",
 			kbID, slugs, types.WikiPageStatusArchived).
@@ -1205,7 +1278,7 @@ func (r *wikiPageRepository) ListAllSlugs(
 	kbID string,
 ) ([]string, error) {
 	var slugs []string
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Pluck("slug", &slugs).Error; err != nil {
@@ -1234,7 +1307,7 @@ func (r *wikiPageRepository) ListPagesCursor(
 	if limit > 500 {
 		limit = 500
 	}
-	q := r.db.WithContext(ctx).
+	q := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Order("id ASC").
 		Limit(limit)
@@ -1275,7 +1348,7 @@ func (r *wikiPageRepository) ListByTypeRecent(
 		limit = 1000
 	}
 	var entries []types.WikiIndexEntry
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("slug", "title", "summary").
 		Where("knowledge_base_id = ? AND page_type = ? AND status <> ?",
@@ -1317,12 +1390,12 @@ func (r *wikiPageRepository) FindSimilarPages(
 	}
 
 	q := strings.ToLower(strings.TrimSpace(query))
-	if dialect.IsSQLite(r.db) {
+	if dialect.IsSQLite(r.dbForKB(ctx, kbID)) {
 		return r.findSimilarPagesSQLite(ctx, kbID, q, pageTypes, limit)
 	}
 
 	var rows []types.WikiPageLite
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("slug, title, page_type, status, aliases, out_links, similarity(lower(title), ?) AS sim", q).
 		Where("knowledge_base_id = ? AND page_type IN ? AND status <> ? AND lower(title) % ?",
@@ -1347,7 +1420,7 @@ func (r *wikiPageRepository) findSimilarPagesSQLite(
 	limit int,
 ) ([]*types.WikiPageLite, error) {
 	var rows []types.WikiPageLite
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("slug, title, page_type, status, aliases, out_links").
 		Where("knowledge_base_id = ? AND page_type IN ? AND status <> ?",
@@ -1511,7 +1584,7 @@ func (r *wikiPageRepository) FindPagesByNormalizedTitles(
 		return nil, nil
 	}
 
-	normSQL := wikiNormalizedTitleSQL(r.db)
+	normSQL := wikiNormalizedTitleSQL(r.dbForKB(ctx, kbID))
 	out := make([]*types.WikiPageLite, 0, len(identities))
 	for start := 0; start < len(identities); start += wikiNormalizedTitleQueryChunk {
 		end := start + wikiNormalizedTitleQueryChunk
@@ -1520,7 +1593,7 @@ func (r *wikiPageRepository) FindPagesByNormalizedTitles(
 		}
 		chunk := identities[start:end]
 		var rows []types.WikiPageLite
-		if err := r.db.WithContext(ctx).
+		if err := r.dbForKB(ctx, kbID).
 			Model(&types.WikiPage{}).
 			Select("slug, title, page_type, status, aliases, out_links").
 			Where("knowledge_base_id = ? AND page_type = ? AND status <> ? AND "+normSQL+" IN ?",
@@ -1541,7 +1614,7 @@ func (r *wikiPageRepository) FindPagesByNormalizedTitles(
 // ListAll retrieves all non-archived wiki pages in a knowledge base.
 func (r *wikiPageRepository) ListAll(ctx context.Context, kbID string) ([]*types.WikiPage, error) {
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Order("page_type ASC, title ASC").
 		Find(&pages).Error; err != nil {
@@ -1564,7 +1637,7 @@ func (r *wikiPageRepository) ListRecentForSuggestions(
 		return nil, nil
 	}
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForTenant(ctx, tenantID, kbIDs[0]).
 		Where("tenant_id = ?", tenantID).
 		Where("knowledge_base_id IN ?", kbIDs).
 		Where("page_type <> ?", types.WikiPageTypeIndex).
@@ -1590,7 +1663,7 @@ func (r *wikiPageRepository) Delete(ctx context.Context, kbID string, slug strin
 		}
 		return nil
 	}
-	db := r.db.WithContext(ctx)
+	db := r.dbForKB(ctx, kbID)
 	if snapshot, guarded := types.WikiPageWriteSnapshotFromContext(ctx); guarded {
 		if snapshot.KnowledgeBaseID != kbID || snapshot.Slug != slug {
 			return ErrWikiPageConflict
@@ -1607,7 +1680,7 @@ func (r *wikiPageRepository) Delete(ctx context.Context, kbID string, slug strin
 
 // DeleteByID soft-deletes a wiki page by ID
 func (r *wikiPageRepository) DeleteByID(ctx context.Context, id string) error {
-	result := r.db.WithContext(ctx).
+	result := r.dbForPageID(ctx, id).
 		Where("id = ?", id).
 		Delete(&types.WikiPage{})
 	if result.Error != nil {
@@ -1627,7 +1700,7 @@ func (r *wikiPageRepository) deleteByTenantAndKnowledgeBase(
 	if kbID == "" {
 		return nil
 	}
-	return r.db.WithContext(ctx).
+	return r.dbForTenant(ctx, tenantID, kbID).
 		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, kbID).
 		Delete(model).Error
 }
@@ -1704,7 +1777,7 @@ func (r *wikiPageRepository) Search(
 func (r *wikiPageRepository) SearchLiteral(
 	ctx context.Context, kbID, query string, limit int,
 ) ([]*types.WikiPage, error) {
-	if !dialect.IsSQLite(r.db) {
+	if !dialect.IsSQLite(r.dbForKB(ctx, kbID)) {
 		query = regexp.QuoteMeta(query)
 	}
 	return r.Search(ctx, kbID, query, limit)
@@ -1732,19 +1805,29 @@ func wikiSearchMatchArgs(pattern, escape string, withEscape bool, copies int) []
 	return args
 }
 
-func (r *wikiPageRepository) wikiSearchMatchOp() (op string, withEscape bool) {
+func (r *wikiPageRepository) wikiSearchMatchOp(db *gorm.DB) (op string, withEscape bool) {
 	// SQLite / Lite (desktop single-binary) has no POSIX ~*; LIKE matches
 	// a literal substring. Postgres production keeps ~*.
-	if dialect.IsSQLite(r.db) {
+	if dialect.IsSQLite(db) {
 		return "LIKE", true
 	}
 	return "~*", false
+}
+
+// rankedWikiPage carries the SQL match rank so per-plane results can be merged.
+type rankedWikiPage struct {
+	types.WikiPage
+	MatchRank int `gorm:"column:match_rank"`
 }
 
 // SearchAcross searches wiki pages in the given knowledge bases with the
 // same field-priority rank as the single-KB Search path, then truncates
 // to a global top-N. SQLite / Lite uses LIKE with an explicit ESCAPE;
 // Postgres uses POSIX ~*.
+//
+// The KBs may belong to tenants on different planes (a KB shared from a
+// dedicated tenant). Each plane returns its own top-N and the global top-N is
+// the best N of their union under the same ordering.
 func (r *wikiPageRepository) SearchAcross(
 	ctx context.Context, kbIDs []string, query string, limit int,
 ) ([]*types.WikiPage, error) {
@@ -1758,7 +1841,41 @@ func (r *wikiPageRepository) SearchAcross(
 		limit = 50
 	}
 
-	op, withEscape := r.wikiSearchMatchOp()
+	planes, err := knowledgeBasePlanes(ctx, r.router, r.db, kbIDs)
+	if err != nil {
+		return nil, err
+	}
+	var ranked []rankedWikiPage
+	for _, plane := range planes {
+		found, err := r.searchAcrossPlane(plane.db, plane.ids, query, limit)
+		if err != nil {
+			return nil, err
+		}
+		ranked = append(ranked, found...)
+	}
+	if len(planes) > 1 {
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].MatchRank != ranked[j].MatchRank {
+				return ranked[i].MatchRank > ranked[j].MatchRank
+			}
+			return ranked[i].UpdatedAt.After(ranked[j].UpdatedAt)
+		})
+		if len(ranked) > limit {
+			ranked = ranked[:limit]
+		}
+	}
+	pages := make([]*types.WikiPage, 0, len(ranked))
+	for i := range ranked {
+		pages = append(pages, &ranked[i].WikiPage)
+	}
+	return pages, nil
+}
+
+// searchAcrossPlane runs the ranked search for the KBs of one plane.
+func (r *wikiPageRepository) searchAcrossPlane(
+	db *gorm.DB, kbIDs []string, query string, limit int,
+) ([]rankedWikiPage, error) {
+	op, withEscape := r.wikiSearchMatchOp(db)
 	pattern := query
 	if withEscape {
 		pattern = "%" + escapeLikePattern(query) + "%"
@@ -1779,8 +1896,8 @@ func (r *wikiPageRepository) SearchAcross(
 	whereArgs = append(whereArgs, kbIDs)
 	whereArgs = append(whereArgs, matchArgs...)
 
-	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	var pages []rankedWikiPage
+	if err := db.Model(&types.WikiPage{}).
 		Select("*, "+rankExpr, matchArgs...).
 		Where("knowledge_base_id IN ? AND "+matchClause, whereArgs...).
 		Where("status != ?", "archived").
@@ -1799,7 +1916,7 @@ func (r *wikiPageRepository) CountByType(ctx context.Context, kbID string) (map[
 		Count    int64
 	}
 	var results []result
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Select("page_type, count(*) as count").
 		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
@@ -1818,10 +1935,10 @@ func (r *wikiPageRepository) CountByType(ctx context.Context, kbID string) (map[
 // CountOrphans returns the number of pages with no inbound links
 func (r *wikiPageRepository) CountOrphans(ctx context.Context, kbID string) (int64, error) {
 	var count int64
-	if err := r.db.WithContext(ctx).
+	if err := r.dbForKB(ctx, kbID).
 		Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
-		Where(r.wikiEmptyInLinksPredicate()).
+		Where(r.wikiEmptyInLinksPredicate(r.dbForKB(ctx, kbID))).
 		// Exclude the index page because it is naturally a root page.
 		Where("page_type <> ?", types.WikiPageTypeIndex).
 		Count(&count).Error; err != nil {
@@ -1831,11 +1948,14 @@ func (r *wikiPageRepository) CountOrphans(ctx context.Context, kbID string) (int
 }
 
 func (r *wikiPageRepository) CreateIssue(ctx context.Context, issue *types.WikiPageIssue) error {
-	return r.db.WithContext(ctx).Create(issue).Error
+	if issue == nil {
+		return nil
+	}
+	return r.dbForKB(ctx, issue.KnowledgeBaseID).Create(issue).Error
 }
 
 func (r *wikiPageRepository) ListIssues(ctx context.Context, kbID string, slug string, status string) ([]*types.WikiPageIssue, error) {
-	query := r.db.WithContext(ctx).Where("knowledge_base_id = ?", kbID)
+	query := r.dbForKB(ctx, kbID).Where("knowledge_base_id = ?", kbID)
 	if slug != "" {
 		query = query.Where("slug = ?", slug)
 	}
@@ -1853,7 +1973,7 @@ func (r *wikiPageRepository) ListIssues(ctx context.Context, kbID string, slug s
 func (r *wikiPageRepository) UpdateIssueStatus(ctx context.Context, kbID string, issueID string, status string) error {
 	// Scoped to the knowledge base the caller was authorized for: issue IDs are
 	// listed to readers, so an ID alone must not reach another KB's issue.
-	result := r.db.WithContext(ctx).Model(&types.WikiPageIssue{}).
+	result := r.dbForKB(ctx, kbID).Model(&types.WikiPageIssue{}).
 		Where("id = ? AND knowledge_base_id = ?", issueID, kbID).
 		Update("status", status)
 	if result.Error != nil {

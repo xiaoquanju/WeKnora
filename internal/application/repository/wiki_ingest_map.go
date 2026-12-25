@@ -19,15 +19,19 @@ func (r *taskPendingOpsRepository) withWikiMapClaim(
 	if claim.Op != wikiProgressIngestOp {
 		return types.ErrWikiProgressClaimLost
 	}
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err := lockWikiProgressClaims(tx, []types.WikiProgressClaim{claim}, true); err != nil {
-			return err
-		}
+	lock, err := newWikiClaimLock([]types.WikiProgressClaim{claim})
+	if err != nil {
+		return err
+	}
+	// The map steps hang off the queue row, so the work runs on the control
+	// plane after the owners (which may live on a dedicated plane) are checked.
+	steps := append(lock.ownerSteps(), lock.claimStep(func(tx *gorm.DB) error {
 		if _, err := wikiSourceAttemptSnapshot(tx, claim, false); err != nil {
 			return err
 		}
 		return work(tx)
-	})
+	}))
+	return runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 }
 
 func (r *taskPendingOpsRepository) LoadWikiMapSteps(

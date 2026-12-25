@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -36,6 +37,14 @@ type DocumentWikiStartResult struct {
 	AlreadyQueued int `json:"already_queued"`
 }
 
+// wikiStartCandidate is one document whose durable Wiki op may be re-armed.
+type wikiStartCandidate struct {
+	id              string
+	tenantID        uint64
+	knowledgeBaseID string
+	anchorID        int64
+}
+
 // StartWiki re-arms existing operations without rewriting their payload or failure budget.
 func (s *DocumentProgressService) StartWiki(
 	ctx context.Context, request DocumentWikiStartRequest,
@@ -48,27 +57,48 @@ func (s *DocumentProgressService) StartWiki(
 	}
 	result := &DocumentWikiStartResult{Requested: request.Count}
 	// Bound candidate scans even when many older rows already have a trigger.
-	query := s.query(ctx, DocumentProgressFilter{
+	docs, err := s.documents(ctx, DocumentProgressFilter{
 		KnowledgeBaseID: request.KnowledgeBaseID, Search: request.Search, Status: "all",
-	}).Joins("JOIN task_pending_ops p ON "+s.pendingSQL()).
-		Where("k.parse_status IN ?", []string{types.ParseStatusCompleted, types.ParseStatusFinalizing}).
-		Where(s.wikiAutoGenerateSQL()).
-		Where(`NOT EXISTS(SELECT 1 FROM task_pending_ops held WHERE held.task_type=p.task_type
-			AND held.scope=p.scope AND held.scope_id=p.scope_id AND held.dedup_key=p.dedup_key
-			AND held.claimed_at>=?)`, time.Now().UTC().Add(-wikiClaimLifetime()))
-	if request.KnowledgeID != "" {
-		query = query.Where("k.id=?", request.KnowledgeID)
-	}
-	var candidates []struct {
-		ID              string
-		TenantID        uint64
-		KnowledgeBaseID string
-		AnchorID        int64
-	}
-	if err := query.Select("k.id,k.tenant_id,k.knowledge_base_id,MIN(p.id) AS anchor_id").
-		Group("k.id,k.tenant_id,k.knowledge_base_id").Order("MIN(p.id) ASC,k.id ASC").Limit(1000).
-		Scan(&candidates).Error; err != nil {
+	}, request.KnowledgeID)
+	if err != nil {
 		return nil, err
+	}
+	states, err := s.loadStates(ctx, docs)
+	if err != nil {
+		return nil, err
+	}
+	stale := time.Now().UTC().Add(-wikiClaimLifetime())
+	candidates := make([]wikiStartCandidate, 0, len(docs))
+	for _, doc := range docs {
+		state, ok := states[doc.ID]
+		if !ok {
+			continue
+		}
+		if doc.ParseStatus != types.ParseStatusCompleted && doc.ParseStatus != types.ParseStatusFinalizing {
+			continue
+		}
+		if state.kb == nil || !state.kb.IsWikiAutoGenerateEnabled() {
+			continue
+		}
+		anchorID, found := state.anchorOpID(doc)
+		if !found || state.hasClaimedOp(doc, stale) {
+			continue
+		}
+		candidates = append(candidates, wikiStartCandidate{
+			id:              doc.ID,
+			tenantID:        doc.TenantID,
+			knowledgeBaseID: doc.KnowledgeBaseID,
+			anchorID:        anchorID,
+		})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].anchorID != candidates[j].anchorID {
+			return candidates[i].anchorID < candidates[j].anchorID
+		}
+		return candidates[i].id < candidates[j].id
+	})
+	if len(candidates) > 1000 {
+		candidates = candidates[:1000]
 	}
 	type kbLangKey struct {
 		tenantID uint64
@@ -79,14 +109,14 @@ func (s *DocumentProgressService) StartWiki(
 		if result.Started >= request.Count {
 			break
 		}
-		lk := kbLangKey{tenantID: candidate.TenantID, kbID: candidate.KnowledgeBaseID}
+		lk := kbLangKey{tenantID: candidate.tenantID, kbID: candidate.knowledgeBaseID}
 		lang, cached := langCache[lk]
 		if !cached {
-			lang = WikiPendingLanguage(ctx, s.db, candidate.TenantID, candidate.KnowledgeBaseID)
+			lang = WikiPendingLanguage(ctx, s.db, candidate.tenantID, candidate.knowledgeBaseID)
 			langCache[lk] = lang
 		}
 		payload := WikiIngestPayload{
-			TenantID: candidate.TenantID, KnowledgeBaseID: candidate.KnowledgeBaseID, KnowledgeID: candidate.ID,
+			TenantID: candidate.tenantID, KnowledgeBaseID: candidate.knowledgeBaseID, KnowledgeID: candidate.id,
 			Language: lang,
 		}
 		raw, err := json.Marshal(payload)
@@ -94,7 +124,7 @@ func (s *DocumentProgressService) StartWiki(
 			return result, err
 		}
 		identity := fmt.Sprintf("%d:%s:%s:%d",
-			candidate.TenantID, candidate.KnowledgeBaseID, candidate.ID, candidate.AnchorID)
+			candidate.tenantID, candidate.knowledgeBaseID, candidate.id, candidate.anchorID)
 		digest := sha256.Sum256([]byte(identity))
 		task := asynq.NewTask(types.TypeWikiIngest, raw, asynq.Queue(types.QueueWiki),
 			asynq.MaxRetry(wikiIngestMaxRetry), asynq.Timeout(WikiIngestTimeout()))

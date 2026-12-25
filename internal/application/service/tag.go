@@ -8,12 +8,12 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	werrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"gorm.io/gorm"
 )
@@ -165,7 +165,7 @@ func (s *knowledgeTagService) CreateTag(
 		sortOrder = -1
 	}
 	tag := &types.KnowledgeTag{
-		ID:              uuid.New().String(),
+		ID:              dataplaneid.NewTagID(kb.TenantID),
 		TenantID:        kb.TenantID,
 		KnowledgeBaseID: kb.ID,
 		Name:            name,

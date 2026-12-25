@@ -11,11 +11,27 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type resourceRepository struct{ db *gorm.DB }
+// resourceRepository persists resource metadata and ownership bindings.
+//
+// Resource rows and bindings are control-plane; the knowledge documents a
+// binding points at are knowledge-plane. The router is only consulted by the
+// reference checks in resource_references.go.
+type resourceRepository struct {
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
+}
 
 // NewResourceRepository creates the persistence adapter for resource metadata.
 func NewResourceRepository(db *gorm.DB) interfaces.ResourceRepository {
 	return &resourceRepository{db: db}
+}
+
+// NewResourceRepositoryWithRouter creates a data-plane-aware adapter for the
+// reference checks that must confirm a binding's document is still live.
+func NewResourceRepositoryWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter,
+) interfaces.ResourceRepository {
+	return &resourceRepository{db: db, router: router}
 }
 
 func (r *resourceRepository) Create(ctx context.Context, resource *types.StoredResource) error {

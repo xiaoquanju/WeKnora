@@ -37,6 +37,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/agent/hitl"
 	"github.com/Tencent/WeKnora/internal/agent/operations"
 	"github.com/Tencent/WeKnora/internal/agent/tools"
+	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	dorisRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/doris"
 	elasticsearchRepoV7 "github.com/Tencent/WeKnora/internal/application/repository/retriever/elasticsearch/v7"
@@ -60,6 +61,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/database"
+	"github.com/Tencent/WeKnora/internal/dataplane"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	confluenceConnector "github.com/Tencent/WeKnora/internal/datasource/connector/confluence"
 	dingtalkConnector "github.com/Tencent/WeKnora/internal/datasource/connector/dingtalk"
@@ -137,6 +139,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(config.LoadConfig))
 	must(container.Provide(initLangfuse))
 	must(container.Provide(initDatabase))
+	must(container.Provide(initDataPlaneRouter))
+	must(container.Provide(initDataPlaneManager))
 	must(container.Provide(initFileService))
 	must(container.Provide(initRedisClient))
 	must(container.Provide(initAntsPool))
@@ -144,6 +148,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// Register core infrastructure cleanups first so LIFO Cleanup() closes
 	// Database and Redis last, after every worker and scheduler has stopped.
 	must(container.Invoke(registerDatabaseCleanup))
+	must(container.Invoke(registerDataPlaneCleanup))
+	// Reset rows stranded by an abrupt shutdown. This is an Invoke rather than
+	// part of initDatabase because documents live on the knowledge plane each
+	// tenant owns, so the sweep needs the router.
+	must(container.Invoke(resetStartupPendingTasks))
 	must(container.Invoke(registerRedisCleanup))
 	must(container.Invoke(registerLangfuseCleanup))
 
@@ -153,6 +162,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// Initialize retrieval engine registry for search capabilities
 	logger.Debugf(ctx, "[Container] Registering retrieval engine registry...")
 	must(container.Provide(initRetrieveEngineRegistry))
+	must(container.Invoke(registerDataPlaneRetrieverResolver))
 
 	// External service clients
 	logger.Debugf(ctx, "[Container] Registering external service clients...")
@@ -177,10 +187,10 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewTenantInvitationRepository))
 	must(container.Provide(repository.NewAuditLogRepository))
 	must(container.Provide(repository.NewKnowledgeBaseRepository))
-	must(container.Provide(repository.NewKnowledgeRepository))
-	must(container.Provide(repository.NewKnowledgeSpanRepository))
-	must(container.Provide(repository.NewChunkRepository))
-	must(container.Provide(repository.NewKnowledgeTagRepository))
+	must(container.Provide(initKnowledgeRepository))
+	must(container.Provide(initKnowledgeSpanRepository))
+	must(container.Provide(initChunkRepository))
+	must(container.Provide(initKnowledgeTagRepository))
 	must(container.Provide(repository.NewSessionRepository))
 	must(container.Provide(repository.NewMessageRepository))
 	must(container.Provide(repository.NewMessageSuggestionRepository))
@@ -191,7 +201,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewModelCatalogRepository))
 	must(container.Provide(neo4jRepo.NewNeo4jRepository))
 	must(container.Provide(neo4jRepo.NewGraphSearchRepository))
-	must(container.Provide(repository.NewGraphSearchEvidenceRepository))
+	must(container.Provide(initGraphSearchEvidenceRepository))
 	must(container.Provide(repository.NewMCPServiceRepository))
 	must(container.Provide(repository.NewMCPToolApprovalRepository))
 	must(container.Provide(repository.NewAgentPromptRepository))
@@ -213,10 +223,10 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewWebSearchStateService))
 	must(container.Provide(repository.NewDataSourceRepository))
 	must(container.Provide(repository.NewSyncLogRepository))
-	must(container.Provide(repository.NewWikiPageRepository))
-	must(container.Provide(repository.NewWikiRecoveryRepository))
+	must(container.Provide(initWikiPageRepository))
+	must(container.Provide(initWikiRecoveryRepository))
 	must(container.Provide(repository.NewMemoryRepository))
-	must(container.Provide(repository.NewTaskPendingOpsRepository))
+	must(container.Provide(initTaskPendingOpsRepository))
 	must(container.Provide(repository.NewTaskDeadLetterRepository))
 	must(container.Provide(repository.NewSandboxAllocationRepository))
 
@@ -287,7 +297,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	) // KBShareService must be registered before KnowledgeService and KnowledgeTagService
 	must(container.Provide(service.NewAgentShareService))
 	must(container.Provide(service.NewKnowledgeService))
-	must(container.Provide(service.NewSpanTracker))
+	must(container.Provide(initSpanTracker))
 	must(container.Provide(service.NewChunkService))
 	must(container.Provide(service.NewKnowledgeTagService))
 	must(container.Provide(embedding.NewBatchEmbedder))
@@ -345,7 +355,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewWebSearchProviderRepository))
 	must(container.Provide(repository.NewVectorStoreRepository))
 	must(container.Provide(repository.NewStorageBackendRepository))
-	must(container.Provide(repository.NewResourceRepository))
+	must(container.Provide(initResourceRepository))
 	must(container.Provide(repository.NewTemporaryDocumentRepository))
 	must(container.Provide(service.NewResourceCatalogWithStorage))
 	// TenantStoreOwnership adapter used by the retriever factory functions
@@ -582,7 +592,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Invoke(startAuditLogRetention))
 	logger.Debugf(ctx, "[Container] Audit log retention runner registered")
 	must(container.Invoke(startSessionSecretRetention))
-	must(container.Provide(service.NewHousekeepingService))
+	must(container.Provide(initHousekeepingService))
 	must(container.Invoke(startHousekeepingService))
 	logger.Debugf(ctx, "[Container] Knowledge housekeeping runner registered")
 	must(container.Provide(chatpipeline.NewEventManager))
@@ -729,7 +739,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(handler.NewEvaluationHandler))
 	must(container.Provide(handler.NewInitializationHandler))
 	must(container.Provide(handler.NewAuthHandler))
-	must(container.Provide(service.NewDocumentProgressService))
+	must(container.Provide(initDocumentProgressService))
 	must(container.Provide(handler.NewSystemHandler))
 	// Dig resolves exact types; adapt the registered service to the handler's
 	// narrower SharedAgentLookup interface at the composition boundary.
@@ -1234,9 +1244,6 @@ func resolveStorageProviderPending(db *gorm.DB) {
 	// errors. The old code assigned seq_id via SELECT MAX()+1 in application
 	// code, which could push values past the DB sequence counter.
 	syncSequences(db)
-
-	// Reset any pending tasks left over from previous aborted runs (Lite App mode)
-	resetPendingTasks(db)
 }
 
 // migrateLegacyStorageBackends backfills the storage_backends table from each
@@ -1935,6 +1942,109 @@ func registerDatabaseCleanup(db *gorm.DB, cleaner interfaces.ResourceCleaner) {
 	}
 	cleaner.RegisterWithName("Database", func() error {
 		return database.CloseDB(db)
+	})
+}
+
+// initDataPlaneRouter provides the tenant -> knowledge data plane router. It
+// is a distinct type from *gorm.DB so dig keeps only one control-plane handle.
+//
+// The access policy keeps a routable ID supplied by an external caller from
+// opening a dedicated tenant's pool the caller has no access path to.
+//
+// The share repository is built here rather than injected: the router is
+// resolved by early Invokes (cleanup, startup reset) before the repository
+// layer is registered. It is stateless over the control-plane db.
+func initDataPlaneRouter(db *gorm.DB, cfg *config.Config) dataplane.Router {
+	shares := repository.NewKBShareRepository(db)
+	return dataplane.NewRouter(db, dataplane.Options{
+		AccessPolicy: access.NewDataPlaneReach(shares, cfg).Reachable,
+	})
+}
+
+// initDataPlaneManager is shared by the create-tenant path (bind the plane at
+// creation) and the admin status/reprobe endpoints.
+func initDataPlaneManager(db *gorm.DB, r dataplane.Router) *dataplane.Manager {
+	return dataplane.NewManager(db, r)
+}
+
+func initKnowledgeRepository(db *gorm.DB, router dataplane.Router) interfaces.KnowledgeRepository {
+	return repository.NewKnowledgeRepositoryWithRouter(db, router)
+}
+
+func initChunkRepository(db *gorm.DB, router dataplane.Router) interfaces.ChunkRepository {
+	return repository.NewChunkRepositoryWithRouter(db, router)
+}
+
+func initKnowledgeTagRepository(db *gorm.DB, router dataplane.Router) interfaces.KnowledgeTagRepository {
+	return repository.NewKnowledgeTagRepositoryWithRouter(db, router)
+}
+
+func initWikiPageRepository(db *gorm.DB, router dataplane.Router) interfaces.WikiPageRepository {
+	return repository.NewWikiPageRepositoryWithRouter(db, router)
+}
+
+func initGraphSearchEvidenceRepository(
+	db *gorm.DB, router dataplane.Router,
+) interfaces.GraphSearchEvidenceRepository {
+	return repository.NewGraphSearchEvidenceRepositoryWithRouter(db, router)
+}
+
+func initKnowledgeSpanRepository(
+	db *gorm.DB, router dataplane.Router,
+) repository.KnowledgeSpanRepository {
+	return repository.NewKnowledgeSpanRepositoryWithRouter(db, router)
+}
+
+func initTaskPendingOpsRepository(
+	db *gorm.DB, router dataplane.Router,
+) interfaces.TaskPendingOpsRepository {
+	return repository.NewTaskPendingOpsRepositoryWithRouter(db, router)
+}
+
+func initWikiRecoveryRepository(db *gorm.DB, router dataplane.Router) repository.WikiRecoveryRepository {
+	return repository.NewWikiRecoveryRepositoryWithRouter(db, router)
+}
+
+func initResourceRepository(db *gorm.DB, router dataplane.Router) interfaces.ResourceRepository {
+	return repository.NewResourceRepositoryWithRouter(db, router)
+}
+
+func initSpanTracker(
+	repo repository.KnowledgeSpanRepository, db *gorm.DB, router dataplane.Router,
+) service.SpanTracker {
+	return service.NewSpanTrackerWithRouter(repo, db, router)
+}
+
+func initHousekeepingService(
+	db *gorm.DB,
+	router dataplane.Router,
+	cfg *config.Config,
+	inspector interfaces.TaskInspector,
+	task interfaces.TaskEnqueuer,
+) *service.HousekeepingService {
+	return service.NewHousekeepingServiceWithRouter(db, router, cfg, inspector, task)
+}
+
+func initDocumentProgressService(
+	db *gorm.DB, router dataplane.Router, task interfaces.TaskEnqueuer,
+) *service.DocumentProgressService {
+	return service.NewDocumentProgressServiceWithRouter(db, router, task)
+}
+
+// resetStartupPendingTasks resets knowledge and sync rows left mid-flight by an
+// abrupt shutdown. Documents are read from every knowledge plane while the
+// durable guards stay on the control plane, so it needs the router.
+func resetStartupPendingTasks(db *gorm.DB, router dataplane.Router) {
+	resetPendingTasksWithRouter(db, router)
+}
+
+func registerDataPlaneCleanup(router dataplane.Router, cleaner interfaces.ResourceCleaner) {
+	if router == nil || cleaner == nil {
+		return
+	}
+	cleaner.RegisterWithName("DataPlaneRouter", func() error {
+		router.Close()
+		return nil
 	})
 }
 

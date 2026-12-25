@@ -46,11 +46,15 @@ func (r *provisioningUserRepo) UpdateUser(_ context.Context, user *types.User) e
 type provisioningTenantService struct {
 	interfaces.TenantService
 	createCalls int
+	created     *types.Tenant
 }
 
-func (s *provisioningTenantService) CreateTenant(context.Context, *types.Tenant) (*types.Tenant, error) {
+func (s *provisioningTenantService) CreateTenant(_ context.Context, tenant *types.Tenant) (*types.Tenant, error) {
 	s.createCalls++
-	return &types.Tenant{ID: 99}, nil
+	copied := *tenant
+	s.created = &copied
+	tenant.ID = 99
+	return tenant, nil
 }
 
 func (s *provisioningTenantService) GetTenantByID(_ context.Context, id uint64) (*types.Tenant, error) {
@@ -64,6 +68,74 @@ type provisioningMemberService struct {
 
 func (s *provisioningMemberService) ListByUser(context.Context, string) ([]*types.TenantMember, error) {
 	return s.members, nil
+}
+
+func TestUserServiceRegisterHonoursKnowledgeDataPlaneMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		request  types.KnowledgeDataPlaneMode
+		expected types.KnowledgeDataPlaneMode
+	}{
+		{name: "default shared", request: "", expected: types.KnowledgeDataPlaneShared},
+		{name: "explicit shared", request: types.KnowledgeDataPlaneShared, expected: types.KnowledgeDataPlaneShared},
+		{name: "explicit dedicated", request: types.KnowledgeDataPlaneDedicated, expected: types.KnowledgeDataPlaneDedicated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &provisioningUserRepo{}
+			tenantSvc := &provisioningTenantService{}
+			svc := &userService{userRepo: repo, tenantService: tenantSvc}
+
+			user, err := svc.Register(context.Background(), &types.RegisterRequest{
+				Username:               "alice",
+				Email:                  "alice@example.com",
+				Password:               "supersecret",
+				KnowledgeDataPlaneMode: tc.request,
+			})
+			if err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			if tenantSvc.created == nil {
+				t.Fatal("tenant was not created")
+			}
+			if tenantSvc.created.KnowledgeDataPlaneMode != tc.expected {
+				t.Fatalf("tenant mode = %q, want %q", tenantSvc.created.KnowledgeDataPlaneMode, tc.expected)
+			}
+			// The registration choice is persisted on the account so later
+			// workspaces inherit it even after this one is deleted.
+			if repo.created == nil {
+				t.Fatal("user was not created")
+			}
+			pref := repo.created.Preferences.DefaultKnowledgeDataPlaneMode
+			if pref == nil || *pref != tc.expected {
+				t.Fatalf("default mode preference = %v, want %q", pref, tc.expected)
+			}
+			if user.TenantID != 99 || repo.created.TenantID != 99 {
+				t.Fatalf("user was not attached to the created workspace: user=%d created=%+v", user.TenantID, repo.created)
+			}
+		})
+	}
+}
+
+func TestUserServiceRegisterRejectsInvalidKnowledgeDataPlaneMode(t *testing.T) {
+	repo := &provisioningUserRepo{}
+	tenantSvc := &provisioningTenantService{}
+	svc := &userService{userRepo: repo, tenantService: tenantSvc}
+
+	_, err := svc.Register(context.Background(), &types.RegisterRequest{
+		Username:               "alice",
+		Email:                  "alice@example.com",
+		Password:               "supersecret",
+		KnowledgeDataPlaneMode: types.KnowledgeDataPlaneMode("bogus"),
+	})
+	if err == nil {
+		t.Fatal("Register accepted an unknown knowledge data plane mode")
+	}
+	if tenantSvc.createCalls != 0 {
+		t.Fatalf("tenant create calls = %d, want 0", tenantSvc.createCalls)
+	}
+	if repo.created != nil {
+		t.Fatal("invalid mode still persisted a user")
+	}
 }
 
 func TestUserServiceRegisterTenantlessSkipsTenantCreation(t *testing.T) {
@@ -85,6 +157,9 @@ func TestUserServiceRegisterTenantlessSkipsTenantCreation(t *testing.T) {
 	}
 	if user.TenantID != 0 || repo.created == nil || repo.created.TenantID != 0 {
 		t.Fatalf("tenantless user persisted with tenant: user=%d created=%v", user.TenantID, repo.created)
+	}
+	if repo.created.Preferences.DefaultKnowledgeDataPlaneMode != nil {
+		t.Fatal("tenantless registration should not store a default data plane mode")
 	}
 }
 

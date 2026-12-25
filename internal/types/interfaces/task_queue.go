@@ -109,6 +109,19 @@ type TaskPendingOpsScopeCleaner interface {
 	DeleteByScope(ctx context.Context, scope, scopeID string) error
 }
 
+// WikiIngestResultCleaner is an optional extension for lifecycle callers that
+// must discard the durable Wiki ingest ledger of removed documents.
+//
+// The ledger (wiki_ingest_results) is control-plane state that survives the
+// consumption of its queue row, so it cannot be cleaned by deleting queue rows
+// and it has no database-level cascade to the knowledge plane. Every path that
+// physically removes a document, or a whole knowledge base, must delete the
+// ledger explicitly or the rows accumulate forever.
+type WikiIngestResultCleaner interface {
+	DeleteWikiIngestResults(ctx context.Context, tenantID uint64, knowledgeIDs []string) error
+	DeleteWikiIngestResultsByKnowledgeBase(ctx context.Context, tenantID uint64, kbID string) error
+}
+
 // TaskPendingOpsDrainer is an optional extension for consumers that must give
 // up on a queue lane. DrainUnclaimedAndRelease deletes the lane's op rows for
 // documents no live batch holds (no row claimed at or after staleBefore) and

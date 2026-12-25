@@ -16,6 +16,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	werrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
@@ -398,7 +399,7 @@ func (s *knowledgeService) CloneChunk(ctx context.Context, src, dst *types.Knowl
 		}
 
 		targetChunk := &types.Chunk{
-			ID:              uuid.New().String(),
+			ID:              dataplaneid.NewChunkID(dst.TenantID),
 			TenantID:        dst.TenantID,
 			KnowledgeID:     dst.ID,
 			KnowledgeBaseID: dst.KnowledgeBaseID,
@@ -939,7 +940,7 @@ func (s *knowledgeService) cloneFAQKnowledgeBase(
 			}
 
 			newChunk := &types.Chunk{
-				ID:              uuid.New().String(),
+				ID:              dataplaneid.NewChunkID(dstKB.TenantID),
 				TenantID:        dstKB.TenantID,
 				KnowledgeID:     dstKnowledge.ID,
 				KnowledgeBaseID: dstKB.ID,
@@ -1047,7 +1048,7 @@ func (s *knowledgeService) getOrCreateFAQKnowledge(ctx context.Context, kb *type
 
 	// Create a new FAQ knowledge entry, copying from source if available
 	knowledge := &types.Knowledge{
-		ID:               uuid.New().String(),
+		ID:               dataplaneid.NewKnowledgeID(kb.TenantID),
 		TenantID:         kb.TenantID,
 		KnowledgeBaseID:  kb.ID,
 		Type:             types.KnowledgeTypeFAQ,
@@ -1797,7 +1798,7 @@ func (s *knowledgeService) getOrCreateTagInTarget(
 		sortOrder = -1
 	}
 	newTag := &types.KnowledgeTag{
-		ID:              uuid.New().String(),
+		ID:              dataplaneid.NewTagID(dstTenantID),
 		TenantID:        dstTenantID,
 		KnowledgeBaseID: dstKnowledgeBaseID,
 		Name:            srcTag.Name,

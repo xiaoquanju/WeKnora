@@ -11,26 +11,27 @@ import (
 // TenantResponse is the viewer-safe tenant profile shape. Secret-bearing
 // columns are omitted or redacted unless the caller has Admin+.
 type TenantResponse struct {
-	ID                  uint64                     `json:"id" extensions:"x-agent=workspace_id"`
-	Name                string                     `json:"name" extensions:"x-agent"`
-	Description         string                     `json:"description" extensions:"x-agent"`
-	Status              string                     `json:"status" extensions:"x-agent"`
-	RetrieverEngines    types.RetrieverEngines     `json:"retriever_engines"`
-	Business            string                     `json:"business"`
-	StorageQuota        int64                      `json:"storage_quota" extensions:"x-agent"`
-	StorageUsed         int64                      `json:"storage_used" extensions:"x-agent"`
-	ContextConfig       *types.ContextConfig       `json:"context_config,omitempty"`
-	WebSearchConfig     *types.WebSearchConfig     `json:"web_search_config,omitempty"`
-	ParserEngineConfig  *types.ParserEngineConfig  `json:"parser_engine_config,omitempty"`
-	Credentials         *types.CredentialsConfig   `json:"credentials,omitempty"`
-	StorageEngineConfig *types.StorageEngineConfig `json:"storage_engine_config,omitempty"`
-	ChatHistoryConfig   *types.ChatHistoryConfig   `json:"chat_history_config,omitempty"`
-	RetrievalConfig     *types.RetrievalConfig     `json:"retrieval_config,omitempty"`
-	MemoryConfig        *types.MemoryConfig        `json:"memory_config,omitempty"`
-	AssistantConfig     *types.AssistantConfig     `json:"assistant_config,omitempty"`
-	CreatedAt           time.Time                  `json:"created_at" extensions:"x-agent"`
-	UpdatedAt           time.Time                  `json:"updated_at" extensions:"x-agent"`
-	DeletedAt           gorm.DeletedAt             `json:"deleted_at"`
+	ID                     uint64                       `json:"id" extensions:"x-agent=workspace_id"`
+	Name                   string                       `json:"name" extensions:"x-agent"`
+	Description            string                       `json:"description" extensions:"x-agent"`
+	Status                 string                       `json:"status" extensions:"x-agent"`
+	KnowledgeDataPlaneMode types.KnowledgeDataPlaneMode `json:"knowledge_data_plane_mode"`
+	RetrieverEngines       types.RetrieverEngines       `json:"retriever_engines"`
+	Business               string                       `json:"business"`
+	StorageQuota           int64                        `json:"storage_quota" extensions:"x-agent"`
+	StorageUsed            int64                        `json:"storage_used" extensions:"x-agent"`
+	ContextConfig          *types.ContextConfig         `json:"context_config,omitempty"`
+	WebSearchConfig        *types.WebSearchConfig       `json:"web_search_config,omitempty"`
+	ParserEngineConfig     *types.ParserEngineConfig    `json:"parser_engine_config,omitempty"`
+	Credentials            *types.CredentialsConfig     `json:"credentials,omitempty"`
+	StorageEngineConfig    *types.StorageEngineConfig   `json:"storage_engine_config,omitempty"`
+	ChatHistoryConfig      *types.ChatHistoryConfig     `json:"chat_history_config,omitempty"`
+	RetrievalConfig        *types.RetrievalConfig       `json:"retrieval_config,omitempty"`
+	MemoryConfig           *types.MemoryConfig          `json:"memory_config,omitempty"`
+	AssistantConfig        *types.AssistantConfig       `json:"assistant_config,omitempty"`
+	CreatedAt              time.Time                    `json:"created_at" extensions:"x-agent"`
+	UpdatedAt              time.Time                    `json:"updated_at" extensions:"x-agent"`
+	DeletedAt              gorm.DeletedAt               `json:"deleted_at"`
 }
 
 // NewTenantResponse converts a stored tenant into its HTTP response shape.
@@ -46,22 +47,23 @@ func NewTenantResponseWithRole(tenant *types.Tenant, role types.TenantRole) *Ten
 	}
 	includeSecrets := role.HasPermission(types.TenantRoleAdmin)
 	resp := &TenantResponse{
-		ID:                tenant.ID,
-		Name:              tenant.Name,
-		Description:       tenant.Description,
-		Status:            tenant.Status,
-		RetrieverEngines:  tenant.RetrieverEngines,
-		Business:          tenant.Business,
-		StorageQuota:      tenant.StorageQuota,
-		StorageUsed:       tenant.StorageUsed,
-		ContextConfig:     tenant.ContextConfig,
-		ChatHistoryConfig: tenant.ChatHistoryConfig,
-		RetrievalConfig:   tenant.RetrievalConfig,
-		MemoryConfig:      tenant.MemoryConfig,
-		AssistantConfig:   tenant.AssistantConfig,
-		CreatedAt:         tenant.CreatedAt,
-		UpdatedAt:         tenant.UpdatedAt,
-		DeletedAt:         tenant.DeletedAt,
+		ID:                     tenant.ID,
+		Name:                   tenant.Name,
+		Description:            tenant.Description,
+		Status:                 tenant.Status,
+		KnowledgeDataPlaneMode: tenant.KnowledgeDataPlaneMode.Normalize(),
+		RetrieverEngines:       tenant.RetrieverEngines,
+		Business:               tenant.Business,
+		StorageQuota:           tenant.StorageQuota,
+		StorageUsed:            tenant.StorageUsed,
+		ContextConfig:          tenant.ContextConfig,
+		ChatHistoryConfig:      tenant.ChatHistoryConfig,
+		RetrievalConfig:        tenant.RetrievalConfig,
+		MemoryConfig:           tenant.MemoryConfig,
+		AssistantConfig:        tenant.AssistantConfig,
+		CreatedAt:              tenant.CreatedAt,
+		UpdatedAt:              tenant.UpdatedAt,
+		DeletedAt:              tenant.DeletedAt,
 	}
 	if includeSecrets {
 		resp.WebSearchConfig = types.WebSearchConfigForResponse(tenant.WebSearchConfig, true)

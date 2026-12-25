@@ -48,11 +48,13 @@ func NewWikiPageHandler(
 	}
 }
 
-// validateWikiKB validates that the KB exists and is a wiki type
+// validateWikiKB validates that the KB exists and is a wiki type. The returned
+// tenant is the KB owner, never the caller: rows written under it must match
+// the KB (the repository guard checks id + tenant_id) and land on the owner's
+// data plane, which differs from the caller's for a shared KB.
 func (h *WikiPageHandler) validateWikiKB(c *gin.Context) (string, uint64, error) {
 	ctx := c.Request.Context()
 	kbID := secutils.SanitizeForLog(c.Param("kb_id"))
-	tenantID := c.GetUint64(types.TenantIDContextKey.String())
 
 	if kbID == "" {
 		return "", 0, errors.NewBadRequestError("Knowledge base ID is required")
@@ -68,7 +70,7 @@ func (h *WikiPageHandler) validateWikiKB(c *gin.Context) (string, uint64, error)
 		return "", 0, errors.NewBadRequestError("Wiki feature is not enabled for this knowledge base")
 	}
 
-	return kbID, tenantID, nil
+	return kbID, kb.TenantID, nil
 }
 
 // getSlugParam extracts and cleans the slug from gin's wildcard path param

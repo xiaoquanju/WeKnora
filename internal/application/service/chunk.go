@@ -16,6 +16,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -570,7 +571,7 @@ func (s *chunkService) UpdateDocumentChunk(
 	now := time.Now()
 	oldRevision := chunk.ContentRevision
 	revision := &types.ChunkRevision{
-		ID: uuid.NewString(), TenantID: chunk.TenantID,
+		ID: dataplaneid.NewChunkID(chunk.TenantID), TenantID: chunk.TenantID,
 		KnowledgeBaseID: chunk.KnowledgeBaseID, KnowledgeID: chunk.KnowledgeID,
 		ChunkID: chunk.ID, Revision: oldRevision, Content: chunk.Content,
 		IsEnabled: chunk.IsEnabled, EditorID: chunk.LastEditorID,

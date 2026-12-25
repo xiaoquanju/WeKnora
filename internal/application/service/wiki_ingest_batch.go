@@ -15,12 +15,12 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/agent"
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"golang.org/x/sync/errgroup"
 )
@@ -2459,7 +2459,7 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 		}
 
 		page = &types.WikiPage{
-			ID:              uuid.New().String(),
+			ID:              dataplaneid.NewWikiPageID(tenantID),
 			TenantID:        tenantID,
 			KnowledgeBaseID: kbID,
 			Slug:            slug,

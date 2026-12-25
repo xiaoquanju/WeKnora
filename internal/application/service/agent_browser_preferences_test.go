@@ -60,3 +60,39 @@ func TestBrowserPreferencesSaveReloadResetAndUserIsolation(t *testing.T) {
 	require.ErrorContains(t, err, "load browser search preferences",
 		"lookup failure must not silently switch the user's search engine")
 }
+
+func TestUpdateUserPreferencesDefaultDataPlaneMode(t *testing.T) {
+	repo := &switchTenantUserRepo{users: map[string]types.User{"alice": {ID: "alice"}}}
+	users := &userService{userRepo: repo}
+	ctx := context.WithValue(t.Context(), types.UserIDContextKey, "alice")
+
+	dedicated := types.KnowledgeDataPlaneDedicated
+	prefs, err := users.UpdateUserPreferences(ctx, "alice", types.UserPreferences{
+		DefaultKnowledgeDataPlaneMode: &dedicated,
+	})
+	require.NoError(t, err)
+	require.Equal(t, &dedicated, prefs.DefaultKnowledgeDataPlaneMode)
+
+	// Omitting the key preserves the saved preference (PATCH semantics).
+	custom := "Use DuckDuckGo"
+	prefs, err = users.UpdateUserPreferences(ctx, "alice", types.UserPreferences{
+		BrowserSearchInstructions: &custom,
+	})
+	require.NoError(t, err)
+	require.Equal(t, &dedicated, prefs.DefaultKnowledgeDataPlaneMode)
+
+	bogus := types.KnowledgeDataPlaneMode("bogus")
+	_, err = users.UpdateUserPreferences(ctx, "alice", types.UserPreferences{
+		DefaultKnowledgeDataPlaneMode: &bogus,
+	})
+	require.ErrorContains(t, err, "invalid default knowledge data plane mode")
+	require.Equal(t, &dedicated, repo.users["alice"].Preferences.DefaultKnowledgeDataPlaneMode,
+		"invalid patch must not mutate stored preferences")
+
+	empty := types.KnowledgeDataPlaneMode("")
+	prefs, err = users.UpdateUserPreferences(ctx, "alice", types.UserPreferences{
+		DefaultKnowledgeDataPlaneMode: &empty,
+	})
+	require.NoError(t, err)
+	require.Nil(t, prefs.DefaultKnowledgeDataPlaneMode, "empty value clears the preference")
+}

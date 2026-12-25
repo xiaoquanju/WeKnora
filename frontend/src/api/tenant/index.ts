@@ -1,5 +1,6 @@
 import { del, get, post, put } from '@/utils/request'
 import i18n from '@/i18n'
+import type { KnowledgeDataPlaneMode } from '@/api/auth'
 
 const t = (key: string) => i18n.global.t(key)
 
@@ -12,6 +13,7 @@ export interface TenantInfo {
   business?: string
   storage_quota?: number
   storage_used?: number
+  knowledge_data_plane_mode?: KnowledgeDataPlaneMode
   created_at: string
   updated_at: string
 }
@@ -355,6 +357,80 @@ export async function searchTenants(params: SearchTenantsParams = {}): Promise<S
     return {
       success: false,
       message: error.message || t('error.tenant.searchFailed')
+    }
+  }
+}
+
+export type DataPlaneStoreStatus = 'preparing' | 'active' | 'failed' | 'disabled'
+
+export interface DataPlaneConnectionConfig {
+  addr?: string
+  host?: string
+  port?: number
+  username?: string
+  password?: string
+  database?: string
+  ssl_mode?: string
+}
+
+export interface DataPlaneCapabilities {
+  retriever_ready?: boolean
+  has_vector?: boolean
+  has_pg_search?: boolean
+  schema_version?: number
+}
+
+export interface TenantDataPlaneStatus {
+  tenant_id: number
+  mode: KnowledgeDataPlaneMode
+  configured: boolean
+  status?: DataPlaneStoreStatus
+  capabilities?: DataPlaneCapabilities
+  last_checked_at?: string
+  connection_config?: DataPlaneConnectionConfig
+}
+
+export async function getTenantDataPlane(
+  tenantId: number,
+): Promise<{ success: boolean; data?: TenantDataPlaneStatus; message?: string }> {
+  try {
+    const response = await get(`/api/v1/tenants/${tenantId}/data-plane`)
+    return response as unknown as { success: boolean; data?: TenantDataPlaneStatus; message?: string }
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'object' && error !== null && 'message' in error &&
+            typeof (error as { message?: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : ''
+    return {
+      success: false,
+      message: message || t('settings.dataIsolation.loadFailed'),
+    }
+  }
+}
+
+export async function configureTenantDataPlane(
+  tenantId: number,
+  connectionConfig: DataPlaneConnectionConfig,
+): Promise<{ success: boolean; data?: TenantDataPlaneStatus; message?: string }> {
+  try {
+    const response = await put(`/api/v1/tenants/${tenantId}/data-plane`, {
+      connection_config: connectionConfig,
+    })
+    return response as unknown as { success: boolean; data?: TenantDataPlaneStatus; message?: string }
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'object' && error !== null && 'message' in error &&
+            typeof (error as { message?: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : ''
+    return {
+      success: false,
+      message: message || t('settings.dataIsolation.configureFailed'),
     }
   }
 }

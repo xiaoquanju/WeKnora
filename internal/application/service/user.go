@@ -145,6 +145,13 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 	if req.Username == "" || req.Email == "" || req.Password == "" {
 		return nil, errors.New("username, email and password are required")
 	}
+	// Empty or unknown values fall back to shared so legacy callers keep the
+	// historical behaviour; an explicit "dedicated" choice is honoured even
+	// though the PostgreSQL connection is configured later from settings.
+	dataPlaneMode := req.KnowledgeDataPlaneMode.Normalize()
+	if req.KnowledgeDataPlaneMode != "" && !req.KnowledgeDataPlaneMode.IsValid() {
+		return nil, fmt.Errorf("invalid knowledge data plane mode %q", req.KnowledgeDataPlaneMode)
+	}
 
 	// Check if user already exists
 	existingUser, _ := s.userRepo.GetUserByEmail(ctx, req.Email)
@@ -177,9 +184,10 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 		// Note: RetrieverEngines is left empty - system will use defaults
 		// from RETRIEVE_DRIVER env.
 		tenant := &types.Tenant{
-			Name:        fmt.Sprintf("%s's Workspace", secutils.SanitizeForLog(req.Username)),
-			Description: "Default workspace",
-			Status:      "active",
+			Name:                   fmt.Sprintf("%s's Workspace", secutils.SanitizeForLog(req.Username)),
+			Description:            "Default workspace",
+			Status:                 "active",
+			KnowledgeDataPlaneMode: dataPlaneMode,
 		}
 
 		createdTenant, err = s.tenantService.CreateTenant(ctx, tenant)
@@ -202,6 +210,11 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 	}
 	if createdTenant != nil {
 		user.TenantID = createdTenant.ID
+		// Remember the registration choice as this account's default for
+		// workspaces created later. Tenantless (invitation) registration has
+		// no mode choice and keeps the empty preference, i.e. platform default.
+		mode := dataPlaneMode
+		user.Preferences.DefaultKnowledgeDataPlaneMode = &mode
 	}
 
 	if shouldPromoteBootstrapSystemAdmin(ctx, s.userRepo, req.Email) {
@@ -745,6 +758,20 @@ func (s *userService) UpdateUserPreferences(
 		} else {
 			v := *patch.LastActiveTenantID
 			merged.LastActiveTenantID = &v
+		}
+	}
+	if patch.DefaultKnowledgeDataPlaneMode != nil {
+		mode := *patch.DefaultKnowledgeDataPlaneMode
+		switch {
+		case mode == "":
+			// Empty string clears the preference; workspace creation then
+			// falls back to the platform default (shared).
+			merged.DefaultKnowledgeDataPlaneMode = nil
+		case mode.IsValid():
+			normalized := mode.Normalize()
+			merged.DefaultKnowledgeDataPlaneMode = &normalized
+		default:
+			return types.UserPreferences{}, fmt.Errorf("invalid default knowledge data plane mode %q", mode)
 		}
 	}
 	if patch.Gallery != nil {

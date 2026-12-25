@@ -394,6 +394,7 @@ export const useAuthStore = defineStore('auth', () => {
         business: tenantSnapshot.business,
         storage_quota: tenantSnapshot.storage_quota,
         storage_used: tenantSnapshot.storage_used,
+        knowledge_data_plane_mode: tenantSnapshot.knowledge_data_plane_mode,
         created_at: tenantSnapshot.created_at || new Date().toISOString(),
         updated_at: tenantSnapshot.updated_at || new Date().toISOString(),
       })

@@ -41,9 +41,14 @@ import (
 
 // HousekeepingService runs background sweeps to recover stuck rows.
 type HousekeepingService struct {
-	db   *gorm.DB
-	cfg  *config.Config
-	cron *cron.Cron
+	db *gorm.DB
+	// router resolves which database owns a tenant's knowledge rows. The
+	// sweeps read documents on the knowledge plane and their spans, queue
+	// rows and dead letters on the control plane, so no sweep may express
+	// both sides in one statement. nil keeps the single-database behaviour.
+	router interfaces.DataPlaneRouter
+	cfg    *config.Config
+	cron   *cron.Cron
 
 	// inspector lets the sweep distinguish a genuinely orphaned row from
 	// one whose enrichment subtasks are merely backlogged behind a busy
@@ -99,8 +104,22 @@ const deletingSpanMessage = "knowledge row was deleted without closing its trace
 func NewHousekeepingService(
 	db *gorm.DB, cfg *config.Config, inspector interfaces.TaskInspector, task interfaces.TaskEnqueuer,
 ) *HousekeepingService {
+	return NewHousekeepingServiceWithRouter(db, nil, cfg, inspector, task)
+}
+
+// NewHousekeepingServiceWithRouter constructs a sweep that reads documents from
+// the knowledge plane each tenant owns. A nil router keeps every tenant on the
+// control-plane database.
+func NewHousekeepingServiceWithRouter(
+	db *gorm.DB,
+	router interfaces.DataPlaneRouter,
+	cfg *config.Config,
+	inspector interfaces.TaskInspector,
+	task interfaces.TaskEnqueuer,
+) *HousekeepingService {
 	return &HousekeepingService{
 		db:        db,
+		router:    router,
 		cfg:       cfg,
 		inspector: inspector,
 		task:      task,
@@ -206,14 +225,7 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 	// without decrementing the counter) leave the row hanging just as
 	// visibly. Housekeeping promotes both states to 'failed' once the
 	// span heartbeat is older than the threshold.
-	var candidates []types.Knowledge
-	if err := apprepo.ExcludePendingPostProcess(h.db.WithContext(ctx)).
-		Where("parse_status IN ? AND updated_at < ?",
-			[]string{types.ParseStatusPending, types.ParseStatusProcessing, types.ParseStatusFinalizing}, cutoff).
-		Find(&candidates).Error; err != nil {
-		logger.Warnf(ctx, "[Housekeeping] knowledge candidate query failed: %v", err)
-		return
-	}
+	candidates := h.sweepCandidates(ctx, cutoff)
 
 	// Queue gate: a row can have a stale span heartbeat yet still
 	// be perfectly healthy when its enrichment subtasks (summary /
@@ -279,13 +291,8 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 	// No span heartbeat exists for the summary stage (it lives in a
 	// downstream asynq task), so we accept the original simple check.
 	summaryCutoff := time.Now().UTC().Add(-1 * time.Hour)
-	resSummary := h.db.WithContext(ctx).Model(&types.Knowledge{}).
-		Where("summary_status = ? AND updated_at < ?", types.SummaryStatusProcessing, summaryCutoff).
-		Update("summary_status", types.SummaryStatusFailed)
-	if resSummary.Error != nil {
-		logger.Warnf(ctx, "[Housekeeping] summary sweep failed: %v", resSummary.Error)
-	} else if resSummary.RowsAffected > 0 {
-		logger.Infof(ctx, "[Housekeeping] recovered %d stuck summary rows", resSummary.RowsAffected)
+	if recovered := h.sweepStuckSummaries(ctx, summaryCutoff); recovered > 0 {
+		logger.Infof(ctx, "[Housekeeping] recovered %d stuck summary rows", recovered)
 	}
 	h.recoverStrandedPendingSummaries(ctx, summaryCutoff)
 
@@ -318,13 +325,18 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 	// wrongly failing a live delete is visible to users, while waiting one
 	// more interval is not. A probe error defers that single row.
 	if h.inspector != nil {
-		var strandedDeletes []types.Knowledge
-		if err := h.db.WithContext(ctx).Unscoped().
-			Where("parse_status = ? AND updated_at < ?", types.ParseStatusDeleting, cutoff).
-			Find(&strandedDeletes).Error; err != nil {
-			logger.Warnf(ctx, "[Housekeeping] deleting candidate query failed: %v", err)
-		} else {
-			recoveredDeletes := int64(0)
+		recoveredDeletes := int64(0)
+		for _, plane := range h.planes(ctx) {
+			var strandedDeletes []types.Knowledge
+			q := plane.DB.WithContext(ctx).Unscoped().
+				Where("parse_status = ? AND updated_at < ?", types.ParseStatusDeleting, cutoff)
+			if plane.Dedicated() {
+				q = q.Where("tenant_id = ?", plane.TenantID)
+			}
+			if err := q.Find(&strandedDeletes).Error; err != nil {
+				logger.Warnf(ctx, "[Housekeeping] deleting candidate query failed: %v", err)
+				continue
+			}
 			for _, k := range strandedDeletes {
 				queued, err := h.inspector.HasQueuedDeleteTasksForKnowledge(ctx, k.ID)
 				if err != nil {
@@ -345,23 +357,26 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 					recoverMsg = "delete task stranded (no queued/active delete task)"
 				}
 				recoverMsg += " > " + threshold.String() + ", recovered by housekeeping"
-				res := h.db.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
-					Where("id = ? AND parse_status = ?", k.ID, types.ParseStatusDeleting).
-					Updates(map[string]interface{}{
-						"parse_status":  types.ParseStatusFailed,
-						"error_message": recoverMsg,
-					})
+				settle := plane.DB.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
+					Where("id = ? AND parse_status = ?", k.ID, types.ParseStatusDeleting)
+				if plane.Dedicated() {
+					settle = settle.Where("tenant_id = ?", plane.TenantID)
+				}
+				res := settle.Updates(map[string]interface{}{
+					"parse_status":  types.ParseStatusFailed,
+					"error_message": recoverMsg,
+				})
 				if res.Error != nil {
 					logger.Warnf(ctx, "[Housekeeping] delete sweep update failed for %s: %v", k.ID, res.Error)
 					continue
 				}
 				recoveredDeletes += res.RowsAffected
 			}
-			if recoveredDeletes > 0 {
-				logger.Infof(ctx,
-					"[Housekeeping] recovered %d stranded deleting row(s) (threshold=%s)",
-					recoveredDeletes, threshold)
-			}
+		}
+		if recoveredDeletes > 0 {
+			logger.Infof(ctx,
+				"[Housekeeping] recovered %d stranded deleting row(s) (threshold=%s)",
+				recoveredDeletes, threshold)
 		}
 	}
 	// Sweep D: terminal rows still carrying open spans.
@@ -372,6 +387,131 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 // the stuck sweep. It is far above any healthy Wiki backlog wait; past it the
 // op is treated as one its consumer will never take.
 const wikiHoldLimit = 48 * time.Hour
+
+// planes enumerates every knowledge plane this sweep must visit. A plane whose
+// dedicated database cannot be resolved is skipped with a warning instead of
+// aborting: the other tenants still need their maintenance.
+func (h *HousekeepingService) planes(ctx context.Context) []apprepo.DataPlane {
+	planes, err := apprepo.DataPlanes(ctx, h.router, h.db)
+	if err != nil {
+		logger.Warnf(ctx, "[Housekeeping] enumerating data planes failed: %v", err)
+		return nil
+	}
+	usable := planes[:0]
+	for _, plane := range planes {
+		if !plane.Usable() {
+			logger.Warnf(ctx, "[Housekeeping] skipping data plane of tenant %d: %v", plane.TenantID, plane.Err)
+			continue
+		}
+		usable = append(usable, plane)
+	}
+	return usable
+}
+
+// sweepCandidates reads stalled documents from every knowledge plane and drops
+// the ones whose current attempt still owns a durable post-process handoff.
+//
+// The handoff rows live on the control plane, so the guard can no longer be an
+// EXISTS inside the document query: each plane is scanned on its own and the
+// protected ids are subtracted in memory.
+//
+// A plane whose query fails (database down, statement timeout) is skipped with
+// a warning: one unreachable tenant database must not stall maintenance for
+// every other tenant. Skipping is the safe direction — the plane's rows are
+// simply not recovered this round.
+func (h *HousekeepingService) sweepCandidates(ctx context.Context, cutoff time.Time) []types.Knowledge {
+	var out []types.Knowledge
+	for _, plane := range h.planes(ctx) {
+		q := plane.DB.WithContext(ctx).
+			Where("parse_status IN ? AND updated_at < ?",
+				[]string{types.ParseStatusPending, types.ParseStatusProcessing, types.ParseStatusFinalizing}, cutoff)
+		if plane.Dedicated() {
+			q = q.Where("tenant_id = ?", plane.TenantID)
+		}
+		var rows []types.Knowledge
+		if err := q.Find(&rows).Error; err != nil {
+			logger.Warnf(ctx, "[Housekeeping] knowledge candidate query failed on plane of tenant %d: %v (skipping)",
+				plane.TenantID, err)
+			continue
+		}
+		kept, err := h.dropPendingHandoffs(ctx, rows)
+		if err != nil {
+			logger.Warnf(ctx, "[Housekeeping] handoff probe failed on plane of tenant %d: %v (skipping)",
+				plane.TenantID, err)
+			continue
+		}
+		out = append(out, kept...)
+	}
+	return out
+}
+
+// sweepStuckSummaries fails summaries left "processing" past the cutoff on
+// every knowledge plane. A failing plane is skipped, not fatal for the round.
+func (h *HousekeepingService) sweepStuckSummaries(ctx context.Context, cutoff time.Time) int64 {
+	var recovered int64
+	for _, plane := range h.planes(ctx) {
+		q := plane.DB.WithContext(ctx).Model(&types.Knowledge{}).
+			Where("summary_status = ? AND updated_at < ?", types.SummaryStatusProcessing, cutoff)
+		if plane.Dedicated() {
+			q = q.Where("tenant_id = ?", plane.TenantID)
+		}
+		res := q.Update("summary_status", types.SummaryStatusFailed)
+		if res.Error != nil {
+			logger.Warnf(ctx, "[Housekeeping] summary sweep failed on plane of tenant %d: %v (skipping)",
+				plane.TenantID, res.Error)
+			continue
+		}
+		recovered += res.RowsAffected
+	}
+	return recovered
+}
+
+// dropPendingHandoffs removes rows whose current attempt still owns a durable
+// post-process handoff. Only "processing" rows are protected, matching the
+// former `NOT (parse_status = 'processing' AND EXISTS (...))` predicate.
+func (h *HousekeepingService) dropPendingHandoffs(
+	ctx context.Context, rows []types.Knowledge,
+) ([]types.Knowledge, error) {
+	pending, err := h.pendingHandoffIDs(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(pending) == 0 {
+		return rows, nil
+	}
+	out := rows[:0]
+	for _, k := range rows {
+		if pending[k.ID] {
+			continue
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+// pendingHandoffIDs resolves, per tenant, which "processing" rows still own a
+// durable post-process handoff for their latest attempt.
+func (h *HousekeepingService) pendingHandoffIDs(
+	ctx context.Context, rows []types.Knowledge,
+) (map[string]bool, error) {
+	byTenant := make(map[uint64][]string)
+	for _, k := range rows {
+		if k.ParseStatus == types.ParseStatusProcessing {
+			byTenant[k.TenantID] = append(byTenant[k.TenantID], k.ID)
+		}
+	}
+	pending := make(map[string]bool)
+	for tenantID, ids := range byTenant {
+		found, err := apprepo.PendingPostProcessKnowledgeIDs(ctx, h.db, tenantID, ids)
+		if err != nil {
+			return nil, err
+		}
+		for id := range found {
+			pending[id] = true
+		}
+	}
+	return pending, nil
+}
 
 // splitExpiredWikiHolds separates Wiki-held rows whose last progress (row
 // update or span heartbeat) predates cutoff.
@@ -395,19 +535,21 @@ func splitExpiredWikiHolds(
 // dropExpiredWikiOps deletes the Wiki ingest ops of rows the sweep just failed
 // past wikiHoldLimit, so the consumer does not later spend a model call on a
 // document that is no longer waiting for it.
+//
+// The op rows are control-plane state while the "already failed" check reads a
+// document, so the check is resolved per plane first and the DELETE then runs
+// on the control plane alone.
 func (h *HousekeepingService) dropExpiredWikiOps(ctx context.Context, expired []types.Knowledge) {
 	if len(expired) == 0 {
 		return
 	}
-	ids := make([]string, 0, len(expired))
-	for _, k := range expired {
-		ids = append(ids, k.ID)
+	failed := h.failedKnowledgeIDs(ctx, expired)
+	if len(failed) == 0 {
+		return
 	}
 	res := h.db.WithContext(ctx).
 		Where("task_type = ? AND scope = ? AND op = ? AND dedup_key IN ?",
-			wikiTaskType, wikiTaskScope, WikiOpIngest, ids).
-		Where("dedup_key IN (?)", h.db.Model(&types.Knowledge{}).Select("id").
-			Where("id IN ? AND parse_status = ?", ids, types.ParseStatusFailed)).
+			wikiTaskType, wikiTaskScope, WikiOpIngest, failed).
 		Delete(&types.TaskPendingOp{})
 	if res.Error != nil {
 		logger.Warnf(ctx, "[Housekeeping] dropping expired wiki ops failed: %v", res.Error)
@@ -418,6 +560,39 @@ func (h *HousekeepingService) dropExpiredWikiOps(ctx context.Context, expired []
 	}
 }
 
+// failedKnowledgeIDs returns the subset of rows that really reached the failed
+// state on the plane that owns them.
+//
+// A plane that cannot be resolved or queried is skipped with a warning instead
+// of aborting the sweep: dropping expired ops is best-effort maintenance, and
+// one unreachable tenant must not keep every other tenant's expired ops alive.
+// Skipping only defers that tenant to the next pass.
+func (h *HousekeepingService) failedKnowledgeIDs(
+	ctx context.Context, rows []types.Knowledge,
+) []string {
+	byTenant := make(map[uint64][]string)
+	for _, k := range rows {
+		byTenant[k.TenantID] = append(byTenant[k.TenantID], k.ID)
+	}
+	var failed []string
+	for tenantID, ids := range byTenant {
+		db, err := apprepo.DataPlaneForTenant(ctx, h.router, h.db, tenantID)
+		if err != nil {
+			logger.Warnf(ctx, "[Housekeeping] skipping expired wiki ops of tenant %d: %v", tenantID, err)
+			continue
+		}
+		var found []string
+		if err := db.WithContext(ctx).Model(&types.Knowledge{}).
+			Where("id IN ? AND tenant_id = ? AND parse_status = ?", ids, tenantID, types.ParseStatusFailed).
+			Pluck("id", &found).Error; err != nil {
+			logger.Warnf(ctx, "[Housekeeping] failed-state probe of tenant %d failed: %v", tenantID, err)
+			continue
+		}
+		failed = append(failed, found...)
+	}
+	return failed
+}
+
 // recoverStrandedPendingSummaries fails summaries left "pending" on rows
 // whose parse run is over. Only the summary task moves a summary out of
 // "pending"; when it gives up without writing a status (knowledge base or
@@ -425,38 +600,46 @@ func (h *HousekeepingService) dropExpiredWikiOps(ctx context.Context, expired []
 // spinner, and the UI polls it, forever. A row whose summary task is still
 // queued is a backlog and is left alone.
 func (h *HousekeepingService) recoverStrandedPendingSummaries(ctx context.Context, cutoff time.Time) {
-	var rows []types.Knowledge
-	if err := h.db.WithContext(ctx).Select("id").
-		Where("summary_status = ? AND parse_status IN ? AND updated_at < ?",
-			types.SummaryStatusPending,
-			[]string{types.ParseStatusCompleted, types.ParseStatusFailed, types.ParseStatusCancelled},
-			cutoff.UTC()).
-		Find(&rows).Error; err != nil {
-		logger.Warnf(ctx, "[Housekeeping] pending summary query failed: %v", err)
-		return
-	}
-	if len(rows) == 0 {
-		return
-	}
-	// One shared queue scan answers every row (see filterOutQueued).
-	queued, err := h.queuedSnapshot(ctx)
-	if err != nil {
-		logger.Warnf(ctx, "[Housekeeping] summary queue probe failed: %v (deferring %d row(s))", err, len(rows))
-		return
-	}
 	var recovered int64
-	for _, k := range rows {
-		if _, ok := queued[k.ID]; ok {
+	for _, plane := range h.planes(ctx) {
+		var rows []types.Knowledge
+		q := plane.DB.WithContext(ctx).Select("id").
+			Where("summary_status = ? AND parse_status IN ? AND updated_at < ?",
+				types.SummaryStatusPending,
+				[]string{types.ParseStatusCompleted, types.ParseStatusFailed, types.ParseStatusCancelled},
+				cutoff.UTC())
+		if plane.Dedicated() {
+			q = q.Where("tenant_id = ?", plane.TenantID)
+		}
+		if err := q.Find(&rows).Error; err != nil {
+			logger.Warnf(ctx, "[Housekeeping] pending summary query failed: %v", err)
 			continue
 		}
-		res := h.db.WithContext(ctx).Model(&types.Knowledge{}).
-			Where("id = ? AND summary_status = ?", k.ID, types.SummaryStatusPending).
-			Update("summary_status", types.SummaryStatusFailed)
-		if res.Error != nil {
-			logger.Warnf(ctx, "[Housekeeping] pending summary update failed for %s: %v", k.ID, res.Error)
+		if len(rows) == 0 {
 			continue
 		}
-		recovered += res.RowsAffected
+		// One shared queue scan answers every row (see filterOutQueued).
+		queued, err := h.queuedSnapshot(ctx)
+		if err != nil {
+			logger.Warnf(ctx, "[Housekeeping] summary queue probe failed: %v (deferring %d row(s))", err, len(rows))
+			continue
+		}
+		for _, k := range rows {
+			if _, ok := queued[k.ID]; ok {
+				continue
+			}
+			recover := plane.DB.WithContext(ctx).Model(&types.Knowledge{}).
+				Where("id = ? AND summary_status = ?", k.ID, types.SummaryStatusPending)
+			if plane.Dedicated() {
+				recover = recover.Where("tenant_id = ?", plane.TenantID)
+			}
+			res := recover.Update("summary_status", types.SummaryStatusFailed)
+			if res.Error != nil {
+				logger.Warnf(ctx, "[Housekeeping] pending summary update failed for %s: %v", k.ID, res.Error)
+				continue
+			}
+			recovered += res.RowsAffected
+		}
 	}
 	if recovered > 0 {
 		logger.Infof(ctx, "[Housekeeping] recovered %d stranded pending summary row(s)", recovered)
@@ -532,13 +715,30 @@ func (h *HousekeepingService) recoverStalled(
 		ids = append(ids, k.ID)
 	}
 	sites := h.locateStalls(ctx, ids)
+	// The candidate query and this update are no longer one statement, so the
+	// durable handoff guard is re-resolved here: a handoff written in between
+	// must still protect its row. An unreadable guard defers every row.
+	protected, err := h.pendingHandoffIDs(ctx, stuck)
+	if err != nil {
+		logger.Warnf(ctx, "[Housekeeping] durable handoff probe failed: %v (deferring %d row(s))", err, len(stuck))
+		return 0
+	}
 
 	var recovered int64
 	for _, k := range stuck {
+		if protected[k.ID] {
+			continue
+		}
 		site := sites[k.ID]
 		msg := stallMessage(k, site, heartbeat, threshold)
-		res := apprepo.ExcludePendingPostProcess(h.db.WithContext(ctx).Model(&types.Knowledge{})).
-			Where("id = ? AND parse_status = ? AND updated_at = ?", k.ID, k.ParseStatus, k.UpdatedAt).
+		db, err := apprepo.DataPlaneForTenant(ctx, h.router, h.db, k.TenantID)
+		if err != nil {
+			logger.Warnf(ctx, "[Housekeeping] resolving data plane for %s failed: %v", k.ID, err)
+			continue
+		}
+		res := db.WithContext(ctx).Model(&types.Knowledge{}).
+			Where("id = ? AND tenant_id = ? AND parse_status = ? AND updated_at = ?",
+				k.ID, k.TenantID, k.ParseStatus, k.UpdatedAt).
 			Updates(map[string]interface{}{
 				"parse_status":           types.ParseStatusFailed,
 				"error_message":          msg,
@@ -945,38 +1145,58 @@ func (h *HousekeepingService) rearmWikiFinalizers(ctx context.Context, threshold
 // path remembering to finalize, and it also retires rows stranded by older
 // releases. The row's own error_message is carried over so
 // the timeline still names the real cause rather than a generic stall.
+//
+// Spans are control-plane rows while the terminal state they are matched
+// against lives on the knowledge plane, so the two sides are read separately
+// and matched by document ID.
 func (h *HousekeepingService) reapTerminalSpans(ctx context.Context) {
-	type openRow struct {
-		ID           int64   `gorm:"column:id"`
-		ParseStatus  string  `gorm:"column:parse_status"`
-		ErrorMessage *string `gorm:"column:error_message"`
+	type openSpan struct {
+		ID          int64  `gorm:"column:id"`
+		KnowledgeID string `gorm:"column:knowledge_id"`
 	}
-	var rows []openRow
-	if err := h.db.WithContext(ctx).
-		Table("knowledge_processing_spans AS s").
-		Select("s.id AS id", "k.parse_status AS parse_status", "k.error_message AS error_message").
-		Joins("JOIN knowledges k ON k.id = s.knowledge_id").
-		Where("s.status IN ?", openSpanStatuses).
-		Where("k.parse_status IN ?", terminalParseStatuses).
-		Find(&rows).Error; err != nil {
+	var spans []openSpan
+	if err := h.db.WithContext(ctx).Model(&types.KnowledgeProcessingSpan{}).
+		Select("id, knowledge_id").
+		Where("status IN ?", openSpanStatuses).
+		Find(&spans).Error; err != nil {
 		logger.Warnf(ctx, "[Housekeeping] terminal span scan failed: %v", err)
+		return
+	}
+	if len(spans) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(spans))
+	seen := make(map[string]struct{}, len(spans))
+	for _, span := range spans {
+		if _, ok := seen[span.KnowledgeID]; ok {
+			continue
+		}
+		seen[span.KnowledgeID] = struct{}{}
+		ids = append(ids, span.KnowledgeID)
+	}
+	terminal := h.terminalKnowledgeStates(ctx, ids)
+	if len(terminal) == 0 {
 		return
 	}
 	now := time.Now().UTC()
 	var closed int64
-	for _, r := range rows {
+	for _, span := range spans {
+		state, ok := terminal[span.KnowledgeID]
+		if !ok {
+			continue
+		}
 		msg := terminalSpanMessage
-		if r.ParseStatus == types.ParseStatusDeleting {
+		if state.parseStatus == types.ParseStatusDeleting {
 			msg = deletingSpanMessage
 		}
-		if r.ErrorMessage != nil && strings.TrimSpace(*r.ErrorMessage) != "" {
-			msg = strings.TrimSpace(*r.ErrorMessage)
+		if state.errorMessage != nil && strings.TrimSpace(*state.errorMessage) != "" {
+			msg = strings.TrimSpace(*state.errorMessage)
 		}
 		if len(msg) > 1024 {
 			msg = common.TruncateUTF8Bytes(msg, 1024)
 		}
 		res := h.db.WithContext(ctx).Model(&types.KnowledgeProcessingSpan{}).
-			Where("id = ? AND status IN ?", r.ID, openSpanStatuses).
+			Where("id = ? AND status IN ?", span.ID, openSpanStatuses).
 			Updates(map[string]any{
 				"status":        types.SpanStatusCancelled,
 				"error_code":    werrors.ErrCodeTaskStalled,
@@ -985,7 +1205,7 @@ func (h *HousekeepingService) reapTerminalSpans(ctx context.Context) {
 				"updated_at":    now,
 			})
 		if res.Error != nil {
-			logger.Warnf(ctx, "[Housekeeping] close terminal span %d failed: %v", r.ID, res.Error)
+			logger.Warnf(ctx, "[Housekeeping] close terminal span %d failed: %v", span.ID, res.Error)
 			continue
 		}
 		closed += res.RowsAffected
@@ -993,6 +1213,49 @@ func (h *HousekeepingService) reapTerminalSpans(ctx context.Context) {
 	if closed > 0 {
 		logger.Infof(ctx, "[Housekeeping] closed %d orphaned span(s) on terminal row(s)", closed)
 	}
+}
+
+// terminalKnowledgeState is the part of a terminal document row the span reaper
+// needs to explain why it closed a span.
+type terminalKnowledgeState struct {
+	parseStatus  string
+	errorMessage *string
+}
+
+// terminalKnowledgeStates resolves, across every knowledge plane, which of the
+// given documents already reached a terminal parse state.
+func (h *HousekeepingService) terminalKnowledgeStates(
+	ctx context.Context, ids []string,
+) map[string]terminalKnowledgeState {
+	type row struct {
+		ID           string  `gorm:"column:id"`
+		ParseStatus  string  `gorm:"column:parse_status"`
+		ErrorMessage *string `gorm:"column:error_message"`
+	}
+	states := make(map[string]terminalKnowledgeState, len(ids))
+	for _, plane := range h.planes(ctx) {
+		// Unscoped: the delete flow writes deleted_at early, so the rows this
+		// reaper exists for are exactly the soft-deleted ones. The former raw
+		// JOIN had no soft-delete filter either.
+		q := plane.DB.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
+			Select("id, parse_status, error_message").
+			Where("id IN ? AND parse_status IN ?", ids, terminalParseStatuses)
+		if plane.Dedicated() {
+			q = q.Where("tenant_id = ?", plane.TenantID)
+		}
+		var rows []row
+		if err := q.Find(&rows).Error; err != nil {
+			// Skipping only leaves this plane's spans open until the next
+			// round; it must not cost every other tenant its span reaping.
+			logger.Warnf(ctx, "[Housekeeping] terminal row scan failed on plane of tenant %d: %v (skipping)",
+				plane.TenantID, err)
+			continue
+		}
+		for _, r := range rows {
+			states[r.ID] = terminalKnowledgeState{parseStatus: r.ParseStatus, errorMessage: r.ErrorMessage}
+		}
+	}
+	return states
 }
 
 // staleThreshold returns how long a "processing" row may sit untouched

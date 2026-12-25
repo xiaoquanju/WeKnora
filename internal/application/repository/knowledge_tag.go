@@ -5,10 +5,25 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"github.com/Tencent/WeKnora/internal/types"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// relationScope resolves the data plane that owns a knowledge ID. It routes
+// exactly like GetKnowledgeTags: a legacy UUID always stays on the control
+// plane (never the caller's own plane), and a routable ID passes the same
+// reachability guard as every other caller-supplied ID.
+func (r *knowledgeRepository) relationScope(
+	ctx context.Context, knowledgeID string, tagIDs []string,
+) (*gorm.DB, string, []string, error) {
+	db, err := dbForDataPlaneID(ctx, r.router, r.db, knowledgeID, dataplaneid.Knowledge)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return db, knowledgeID, tagIDs, nil
+}
 
 // SetKnowledgeTags replaces all tags for a single knowledge entry.
 // It deletes existing relations and inserts new ones in a transaction.
@@ -17,7 +32,11 @@ func (r *knowledgeRepository) SetKnowledgeTags(
 	knowledgeID string,
 	tagIDs []string,
 ) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	db, knowledgeID, tagIDs, err := r.relationScope(ctx, knowledgeID, tagIDs)
+	if err != nil {
+		return err
+	}
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Delete all existing tag relations for this knowledge
 		if err := tx.Where("knowledge_id = ?", knowledgeID).
 			Delete(&types.KnowledgeTagRelation{}).Error; err != nil {
@@ -76,7 +95,11 @@ func (r *knowledgeRepository) AddKnowledgeTagRelations(
 		return nil
 	}
 
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	db, err := dbForTenant(ctx, r.router, r.db, tenantID)
+	if err != nil {
+		return err
+	}
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var knowledgeCount int64
 		if err := tx.Model(&types.Knowledge{}).
 			Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND deleted_at IS NULL", knowledgeID, tenantID, kbID).
@@ -125,25 +148,32 @@ func (r *knowledgeRepository) GetKnowledgeTags(
 	if len(knowledgeIDs) == 0 {
 		return result, nil
 	}
-
 	// Query relations and join with knowledge_tags to get full tag info
 	type relationWithTag struct {
 		KnowledgeID string `gorm:"column:knowledge_id"`
 		types.KnowledgeTag
 	}
-	var rows []relationWithTag
-	if err := r.db.WithContext(ctx).
-		Table("knowledge_tag_relations AS ktr").
-		Select("ktr.knowledge_id, kt.id, kt.seq_id, kt.tenant_id, kt.knowledge_base_id, kt.name, kt.color, kt.sort_order, kt.created_at, kt.updated_at").
-		Joins("JOIN knowledge_tags AS kt ON ktr.tag_id = kt.id").
-		Where("ktr.knowledge_id IN (?)", knowledgeIDs).
-		Find(&rows).Error; err != nil {
+	// A batch may mix shared KBs and several dedicated tenants; fan out by the
+	// tenant encoded in each ID instead of assuming the first ID.
+	groups, err := groupIDsByDataPlane(ctx, r.router, r.db, knowledgeIDs, dataplaneid.Knowledge)
+	if err != nil {
 		return nil, err
 	}
-
-	for _, row := range rows {
-		tag := row.KnowledgeTag
-		result[row.KnowledgeID] = append(result[row.KnowledgeID], &tag)
+	for _, group := range groups {
+		var rows []relationWithTag
+		if err := group.db.WithContext(ctx).
+			Table("knowledge_tag_relations AS ktr").
+			Select("ktr.knowledge_id, kt.id, kt.seq_id, kt.tenant_id, kt.knowledge_base_id, "+
+				"kt.name, kt.color, kt.sort_order, kt.created_at, kt.updated_at").
+			Joins("JOIN knowledge_tags AS kt ON ktr.tag_id = kt.id").
+			Where("ktr.knowledge_id IN (?)", group.ids).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			tag := row.KnowledgeTag
+			result[row.KnowledgeID] = append(result[row.KnowledgeID], &tag)
+		}
 	}
 	return result, nil
 }
@@ -153,7 +183,11 @@ func (r *knowledgeRepository) DeleteKnowledgeTagRelations(
 	ctx context.Context,
 	knowledgeID string,
 ) error {
-	return r.db.WithContext(ctx).
+	db, knowledgeID, _, err := r.relationScope(ctx, knowledgeID, nil)
+	if err != nil {
+		return err
+	}
+	return db.WithContext(ctx).
 		Where("knowledge_id = ?", knowledgeID).
 		Delete(&types.KnowledgeTagRelation{}).Error
 }

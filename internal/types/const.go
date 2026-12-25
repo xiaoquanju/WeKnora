@@ -135,6 +135,9 @@ const (
 	// ChatParserEngineContextKey carries the resolved parser engine
 	// from the agent's ChatParserEngineRules for chat attachment processing.
 	ChatParserEngineContextKey ContextKey = "ChatParserEngine"
+	// DataPlaneIDGuardContextKey marks a context that serves an external
+	// caller; see WithDataPlaneIDGuard.
+	DataPlaneIDGuardContextKey ContextKey = "DataPlaneIDGuard"
 )
 
 // String returns the string representation of the context key

@@ -10,9 +10,9 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
-	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 )
 
@@ -566,7 +566,7 @@ func (s *knowledgeService) cloneKnowledge(
 		return err
 	}
 	dst := &types.Knowledge{
-		ID:               uuid.NewString(),
+		ID:               dataplaneid.NewKnowledgeID(targetKB.TenantID),
 		TenantID:         targetKB.TenantID,
 		KnowledgeBaseID:  targetKB.ID,
 		Type:             src.Type,

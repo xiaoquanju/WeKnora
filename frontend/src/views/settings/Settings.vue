@@ -153,6 +153,11 @@
           <StorageBackendSettings />
         </div>
 
+        <!-- 数据隔离：为隔离模式空间绑定独立 PostgreSQL -->
+        <div v-if="currentSection === 'data-isolation'" class="section">
+          <DataIsolationSettings />
+        </div>
+
         <!-- 沙箱 -->
         <div v-if="currentSection === 'sandbox'" class="section">
           <SandboxSettings />
@@ -242,6 +247,7 @@ import AssistantSettings from './AssistantSettings.vue'
 import VectorStoreSettings from './VectorStoreSettings.vue'
 import ParserEngineSettings from './ParserEngineSettings.vue'
 import StorageBackendSettings from './StorageBackendSettings.vue'
+import DataIsolationSettings from './DataIsolationSettings.vue'
 import SandboxSettings from './SandboxSettings.vue'
 import WeKnoraCloudSettings from './WeKnoraCloudSettings.vue'
 import TenantMembers from './TenantMembers.vue'
@@ -358,6 +364,11 @@ const canSeeSection = (key: string): boolean => {
   if (SYSTEM_ADMIN_SECTIONS.has(key)) {
     return authStore.isSystemAdmin
   }
+  // 数据隔离页只对创建时选择隔离模式的空间开放；共享空间没有该设置页。
+  if (key === 'data-isolation') {
+    if (authStore.tenant?.knowledge_data_plane_mode !== 'dedicated') return false
+    if (authStore.isSystemAdmin) return true
+  }
   const min = SETTINGS_SECTION_MIN_ROLE[key] ?? 'viewer'
   // canAccessAllTenants（superuser）和路由层一样必须 bypass，否则 cross-tenant
   // 管理员看不到自己有权操作的入口（参考 TenantMembers.vue 的 canManage）。
@@ -389,6 +400,7 @@ const navItems = computed(() => {
     { key: 'vectorstore', icon: 'data-base', label: t('settings.vectorStoreEngine') },
     { key: 'parser', icon: 'file-search', label: t('settings.parserEngine') },
     { key: 'storage', icon: 'cloud', label: t('settings.storageEngine') },
+    { key: 'data-isolation', icon: 'lock-on', label: t('settings.dataIsolation.title') },
     { key: 'sandbox', icon: 'code', label: t('settings.sandbox.title') },
     { key: 'system', icon: 'info-circle', label: t('settings.versionInfo') },
     { key: 'system-global', icon: 'server', label: t('settings.system') },
@@ -449,6 +461,7 @@ const navGroups = computed<NavGroup[]>(() => {
         'vectorstore',
         'parser',
         'storage',
+        'data-isolation',
         'sandbox',
         'websearch',
       ]),
@@ -525,7 +538,7 @@ const handleClose = () => {
   // Only go back when Vue Router knows the previous route is inside the app.
   if (route.path === '/platform/settings') {
     const sec = route.query.section
-    if (sec === 'model-catalog' || sec === 'system-model-usage' || sec === 'system-global' || sec === 'runtime-queues' || sec === 'platform-api-keys' || sec === 'system-audit-log') {
+    if (sec === 'data-isolation' || sec === 'model-catalog' || sec === 'system-model-usage' || sec === 'system-global' || sec === 'runtime-queues' || sec === 'platform-api-keys' || sec === 'system-audit-log') {
       router.push('/platform/knowledge-bases')
     } else {
       const back = router.options.history.state.back

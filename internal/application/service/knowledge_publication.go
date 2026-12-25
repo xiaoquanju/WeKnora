@@ -232,21 +232,39 @@ func (h *HousekeepingService) replayPostProcess(
 	if err := json.Unmarshal(op.Payload, &p); err != nil {
 		return err
 	}
-	var live int64
+	// The liveness check spans both planes: the document row lives on the
+	// knowledge plane while its latest attempt and its knowledge base live on
+	// the control plane. Read the control-plane facts first, then the row.
+	var latest int
+	if err := db.Model(&types.KnowledgeProcessingSpan{}).
+		Where("knowledge_id = ?", op.ScopeID).
+		Select("COALESCE(MAX(attempt), 0)").Scan(&latest).Error; err != nil {
+		return err
+	}
 	// A KB is soft-deleted before its documents are cleaned up. A surviving
 	// processing row must not rearm image or publish work for that KB.
-	liveKB := db.Model(&types.KnowledgeBase{}).Select("1").
-		Where("id = ? AND tenant_id = ?", p.KnowledgeBaseID, op.TenantID)
-	err := db.Model(&types.Knowledge{}).
-		Where("EXISTS (?)", liveKB).
-		Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND parse_status = ?",
-			op.ScopeID, op.TenantID, p.KnowledgeBaseID, types.ParseStatusProcessing).
-		Where("COALESCE((SELECT MAX(attempt) FROM knowledge_processing_spans WHERE knowledge_id = ?),0) = ?",
-			op.ScopeID, p.Attempt).
-		Count(&live).
-		Error
-	if err != nil {
-		return err
+	var liveKB int64
+	if latest == p.Attempt {
+		if err := db.Model(&types.KnowledgeBase{}).
+			Where("id = ? AND tenant_id = ?", p.KnowledgeBaseID, op.TenantID).
+			Count(&liveKB).Error; err != nil {
+			return err
+		}
+	}
+	var live int64
+	if liveKB > 0 {
+		data, err := repository.DataPlaneForTenant(ctx, h.router, h.db, op.TenantID)
+		if err != nil {
+			return err
+		}
+		err = data.WithContext(ctx).Model(&types.Knowledge{}).
+			Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND parse_status = ?",
+				op.ScopeID, op.TenantID, p.KnowledgeBaseID, types.ParseStatusProcessing).
+			Count(&live).
+			Error
+		if err != nil {
+			return err
+		}
 	}
 	if live == 0 || p.KnowledgeID != op.ScopeID || p.TenantID != op.TenantID {
 		return db.Where("claim_epoch = ?", op.ClaimEpoch).Delete(&op).Error

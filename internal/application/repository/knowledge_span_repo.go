@@ -3,11 +3,13 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/database/dialect"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -58,12 +60,22 @@ type KnowledgeSpanRepository interface {
 }
 
 type knowledgeSpanRepository struct {
-	db *gorm.DB
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
 }
 
 // NewKnowledgeSpanRepository wires the GORM-backed implementation.
 func NewKnowledgeSpanRepository(db *gorm.DB) KnowledgeSpanRepository {
 	return &knowledgeSpanRepository{db: db}
+}
+
+// NewKnowledgeSpanRepositoryWithRouter wires the data-plane-aware
+// implementation. Span rows stay on the control plane; the router only
+// resolves the knowledge row that root allocation validates against.
+func NewKnowledgeSpanRepositoryWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter,
+) KnowledgeSpanRepository {
+	return &knowledgeSpanRepository{db: db, router: router}
 }
 
 func (r *knowledgeSpanRepository) Upsert(ctx context.Context, row *types.KnowledgeProcessingSpan) error {
@@ -142,6 +154,53 @@ func lockParseAttempt(tx *gorm.DB, id string) error {
 		wikiSourceAttemptFenceNamespace, id).Error
 }
 
+// stampParseAttempt records attempt as the row's fencing token on the plane
+// that owns the row. It only moves forward, so replaying an older allocation
+// can never re-open a superseded attempt.
+func stampParseAttempt(data *gorm.DB, knowledgeID string, attempt int) error {
+	if attempt <= 0 {
+		return nil
+	}
+	return data.Exec("UPDATE knowledges SET parse_attempt = ? WHERE id = ? AND parse_attempt < ?",
+		attempt, knowledgeID, attempt).Error
+}
+
+// parseAttemptSuperseded locks the knowledge row and reports whether a newer
+// attempt than the caller's has been stamped on it. The control-plane span
+// fence cannot reach a dedicated plane, and its lock is released before the
+// data-plane transaction starts; this check runs inside that transaction and
+// holds the row lock until it commits, so a newer root's stamp either
+// happened before (the write is declined) or waits for it.
+//
+// attempt <= 0 is a legacy delivery: it keeps the span fence only. A missing
+// row is not "superseded"; the caller's own CAS decides what that means.
+func parseAttemptSuperseded(data *gorm.DB, knowledgeID string, attempt int) (bool, error) {
+	if attempt <= 0 {
+		return false, nil
+	}
+	var stamped []int
+	if err := data.Model(&types.Knowledge{}).Unscoped().
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ?", knowledgeID).Limit(1).
+		Pluck("parse_attempt", &stamped).Error; err != nil {
+		return false, err
+	}
+	return len(stamped) == 1 && stamped[0] > attempt, nil
+}
+
+// fenceParseAttempt is parseAttemptSuperseded for steps that report a
+// declined delivery as errSkipParseOwner.
+func fenceParseAttempt(data *gorm.DB, knowledgeID string, attempt int) error {
+	superseded, err := parseAttemptSuperseded(data, knowledgeID, attempt)
+	if err != nil {
+		return err
+	}
+	if superseded {
+		return errSkipParseOwner
+	}
+	return nil
+}
+
 // A manual edit commits its content before enqueue. A worker holding the
 // previous revision must stop even if the new root has not been opened yet.
 func sameParseSource(expected, current *types.Knowledge) (bool, error) {
@@ -168,50 +227,163 @@ func sameParseSource(expected, current *types.Knowledge) (bool, error) {
 	return *a == *b, nil
 }
 
-// CreateRoot allocates the attempt and inserts its root in the same transaction.
+// CreateRoot allocates the attempt and inserts its root.
+//
+// The attempt fence and the span rows are control-plane; validating that the
+// document still owns the scheduled source reads the knowledge row, which lives
+// on the knowledge plane. A shared tenant keeps all of it in one transaction; a
+// dedicated tenant validates on the data plane first and then allocates under
+// the control-plane fence.
 func (r *knowledgeSpanRepository) CreateRoot(
 	ctx context.Context,
 	root *types.KnowledgeProcessingSpan,
 	expected *types.Knowledge,
 ) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockParseAttempt(tx, root.KnowledgeID); err != nil {
-			return err
-		}
-		// A producer may have been paused between saving a revision and
-		// scheduling it. Never let that stale producer supersede a newer edit.
-		if expected != nil {
-			if root.Metadata == nil {
-				root.Metadata = types.JSONMap{}
-			}
-			root.Metadata["versioned_handoff"] = true
-			var current types.Knowledge
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(
-				"id = ? AND tenant_id = ? AND knowledge_base_id = ?",
-				root.KnowledgeID, expected.TenantID, expected.KnowledgeBaseID).
-				Take(&current).Error; err != nil {
+	var tenantID uint64
+	if expected != nil {
+		tenantID = expected.TenantID
+	}
+	steps, err := r.rootSteps(ctx, root, expected)
+	if err != nil {
+		return err
+	}
+	return runPlaneSteps(ctx, r.router, r.db, tenantID, steps...)
+}
+
+// rootSteps returns the ordered plane steps that allocate one attempt root.
+// Callers that need extra work in the same logical step append their own steps
+// instead of calling CreateRoot from inside a control-plane step.
+func (r *knowledgeSpanRepository) rootSteps(
+	ctx context.Context,
+	root *types.KnowledgeProcessingSpan,
+	expected *types.Knowledge,
+) ([]planeStep, error) {
+	if expected == nil {
+		return []planeStep{controlStep(func(control *gorm.DB) error {
+			if err := lockParseAttempt(control, root.KnowledgeID); err != nil {
 				return err
 			}
-			matches, err := sameParseSource(expected, &current)
-			if err != nil {
+			return allocateRoot(ctx, control, root)
+		})}, nil
+	}
+	steps := []planeStep{
+		controlStep(func(control *gorm.DB) error {
+			return lockParseAttempt(control, root.KnowledgeID)
+		}),
+		dataStep(func(data *gorm.DB) error {
+			return validateRootSource(data, root, expected)
+		}),
+		controlStep(func(control *gorm.DB) error {
+			// A dedicated tenant runs each step in its own transaction, so the
+			// fence taken above is already released here. Re-take it around
+			// MAX(attempt)+1: two roots would otherwise share one attempt
+			// number (the span IDs differ, so both inserts succeed). A shared
+			// tenant re-enters the lock it already holds.
+			if err := lockParseAttempt(control, root.KnowledgeID); err != nil {
 				return err
 			}
-			if expected.IsManual() && (!matches || len(expected.Metadata) == 0) {
-				return errors.New("manual revision changed before enqueue")
-			}
-			if !matches || current.ParseStatus == types.ParseStatusDeleting ||
-				(current.ParseStatus == types.ParseStatusCancelled && expected.ParseStatus != current.ParseStatus) {
-				return errors.New("knowledge source changed before enqueue")
-			}
+			return allocateRoot(ctx, control, root)
+		}),
+	}
+	dedicated, err := dedicatedPlane(ctx, r.router, expected.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	if !dedicated {
+		// One transaction: the stamp commits together with the root.
+		return append(steps, dataStep(func(data *gorm.DB) error {
+			return stampParseAttempt(data, root.KnowledgeID, root.Attempt)
+		})), nil
+	}
+	// A dedicated tenant validates and allocates in two databases, so the
+	// validation transaction commits before the root exists: a manual edit can
+	// still land in between and leave a stale producer owning an open attempt.
+	// Re-validate after the allocation and undo the root when the source moved.
+	// A shared tenant needs none of this — one transaction holds the row lock
+	// from validation to commit.
+	//
+	// The stamp runs under the same row lock as the re-validation: from that
+	// commit on, every write of an older attempt is declined on this plane.
+	return append(steps, dataStep(func(data *gorm.DB) error {
+		if err := validateRootSource(data, root, expected); err != nil {
+			return r.cancelStaleRoot(ctx, root, err)
 		}
-		spans := knowledgeSpanRepository{db: tx}
-		n, err := spans.NextAttempt(ctx, root.KnowledgeID)
-		if err != nil {
-			return err
-		}
-		root.Attempt = n
-		return spans.Upsert(ctx, root)
-	})
+		return stampParseAttempt(data, root.KnowledgeID, root.Attempt)
+	})), nil
+}
+
+// cancelStaleRoot closes the attempt that was already committed on the control
+// plane when the post-allocation re-validation rejects the source. The
+// allocation cannot be rolled back from the data plane, so the root is flipped
+// to cancelled instead: the next retry allocates a fresh attempt, and the stale
+// one stays queryable for post-mortem.
+func (r *knowledgeSpanRepository) cancelStaleRoot(
+	ctx context.Context, root *types.KnowledgeProcessingSpan, cause error,
+) error {
+	if root.Attempt <= 0 || root.SpanID == "" {
+		return cause
+	}
+	now := time.Now().UTC()
+	err := r.db.WithContext(ctx).Model(&types.KnowledgeProcessingSpan{}).
+		Where("knowledge_id = ? AND attempt = ? AND span_id = ? AND status IN ?",
+			root.KnowledgeID, root.Attempt, root.SpanID,
+			[]string{types.SpanStatusPending, types.SpanStatusRunning}).
+		Updates(map[string]any{
+			"status":        types.SpanStatusCancelled,
+			"error_code":    "SOURCE_CHANGED",
+			"error_message": common.CleanInvalidUTF8(cause.Error()),
+			"finished_at":   now,
+			"updated_at":    now,
+		}).Error
+	if err != nil {
+		return fmt.Errorf("%w (cancelling the stale root also failed: %v)", cause, err)
+	}
+	return cause
+}
+
+// validateRootSource rejects a producer that was paused between saving a
+// revision and scheduling it, so a stale producer can never supersede a newer
+// edit. It runs against the plane that owns the knowledge row.
+func validateRootSource(
+	data *gorm.DB,
+	root *types.KnowledgeProcessingSpan,
+	expected *types.Knowledge,
+) error {
+	if root.Metadata == nil {
+		root.Metadata = types.JSONMap{}
+	}
+	root.Metadata["versioned_handoff"] = true
+	var current types.Knowledge
+	if err := data.Clauses(clause.Locking{Strength: "UPDATE"}).Where(
+		"id = ? AND tenant_id = ? AND knowledge_base_id = ?",
+		root.KnowledgeID, expected.TenantID, expected.KnowledgeBaseID).
+		Take(&current).Error; err != nil {
+		return err
+	}
+	matches, err := sameParseSource(expected, &current)
+	if err != nil {
+		return err
+	}
+	if expected.IsManual() && (!matches || len(expected.Metadata) == 0) {
+		return errors.New("manual revision changed before enqueue")
+	}
+	if !matches || current.ParseStatus == types.ParseStatusDeleting ||
+		(current.ParseStatus == types.ParseStatusCancelled && expected.ParseStatus != current.ParseStatus) {
+		return errors.New("knowledge source changed before enqueue")
+	}
+	return nil
+}
+
+// allocateRoot assigns the next attempt number and upserts the root span. The
+// caller must already hold the attempt fence on control.
+func allocateRoot(ctx context.Context, control *gorm.DB, root *types.KnowledgeProcessingSpan) error {
+	spans := knowledgeSpanRepository{db: control}
+	n, err := spans.NextAttempt(ctx, root.KnowledgeID)
+	if err != nil {
+		return err
+	}
+	root.Attempt = n
+	return spans.Upsert(ctx, root)
 }
 
 func (r *knowledgeSpanRepository) NextAttempt(ctx context.Context, knowledgeID string) (int, error) {

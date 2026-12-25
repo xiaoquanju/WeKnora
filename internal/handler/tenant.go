@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/dataplane"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -39,6 +41,9 @@ type TenantHandler struct {
 	systemSettingSvc interfaces.SystemSettingService
 	// modelService validates the models chosen as workspace defaults.
 	modelService interfaces.ModelService
+	// dataPlaneManager binds a dedicated knowledge PG at creation time; nil in
+	// deployments that only support shared planes (and in handler unit tests).
+	dataPlaneManager *dataplane.Manager
 }
 
 // NewTenantHandler creates a new tenant handler instance with the provided service
@@ -68,6 +73,7 @@ func NewTenantHandler(
 	config *config.Config,
 	systemSettingSvc interfaces.SystemSettingService,
 	modelService interfaces.ModelService,
+	dataPlaneManager *dataplane.Manager,
 ) *TenantHandler {
 	return &TenantHandler{
 		service:          service,
@@ -79,6 +85,7 @@ func NewTenantHandler(
 		config:           config,
 		systemSettingSvc: systemSettingSvc,
 		modelService:     modelService,
+		dataPlaneManager: dataPlaneManager,
 	}
 }
 
@@ -95,6 +102,45 @@ func NewTenantHandler(
 type createTenantRequest struct {
 	Name        string `json:"name" binding:"required,min=1,max=128"`
 	Description string `json:"description" binding:"max=512"`
+	// KnowledgeDataPlaneMode is optional and defaults to the caller's
+	// account preference (otherwise shared). A dedicated workspace starts
+	// unconfigured; its PostgreSQL connection is supplied later through
+	// the data-plane settings endpoint.
+	KnowledgeDataPlaneMode types.KnowledgeDataPlaneMode `json:"knowledge_data_plane_mode,omitempty"`
+}
+
+// createTenantAdminRequest is the cross-tenant superuser / platform-key shape.
+// It keeps the legacy full Tenant payload and adds connection_config so a
+// dedicated data plane can be bound in the same request that creates the
+// workspace. Self-service callers never see this shape.
+type createTenantAdminRequest struct {
+	types.Tenant
+	ConnectionConfig *types.ConnectionConfig `json:"connection_config,omitempty"`
+}
+
+// connectionConfigProvided reports whether a caller supplied any connection
+// detail at all. An omitted, null or all-empty object means "dedicated,
+// configure later"; anything else is a binding attempt, and an unusable one
+// must fail loudly instead of quietly leaving the workspace unconfigured.
+func connectionConfigProvided(cfg *types.ConnectionConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	return strings.TrimSpace(cfg.Addr) != "" ||
+		strings.TrimSpace(cfg.Host) != "" ||
+		cfg.Port != 0 ||
+		strings.TrimSpace(cfg.Username) != "" ||
+		cfg.Password != "" ||
+		cfg.APIKey != "" ||
+		strings.TrimSpace(cfg.Database) != "" ||
+		strings.TrimSpace(cfg.SSLMode) != "" ||
+		strings.TrimSpace(cfg.GrpcAddress) != "" ||
+		strings.TrimSpace(cfg.Scheme) != "" ||
+		strings.TrimSpace(cfg.Version) != "" ||
+		cfg.HTTPPort != 0 ||
+		cfg.UseTLS ||
+		cfg.InsecureSkipVerify ||
+		cfg.UseDefaultConnection
 }
 
 // updateTenantRequest is the JSON body for PUT /tenants/:id. Only the
@@ -262,21 +308,53 @@ func (h *TenantHandler) CreateTenant(c *gin.Context) {
 	}
 
 	var tenantData types.Tenant
+	var dataPlaneConfig *types.ConnectionConfig
 
 	if catalogManager {
 		// Backward-compatible path for cross-tenant superusers: accept
 		// the full Tenant payload (status, storage_quota, retriever
 		// engines, configs...) so existing tooling keeps working.
-		if err := c.ShouldBindJSON(&tenantData); err != nil {
+		var req createTenantAdminRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
 			logger.Error(ctx, "Failed to parse request parameters", err)
 			appErr := errors.NewValidationError("Invalid request parameters").WithDetails(err.Error())
 			c.Error(appErr)
 			return
 		}
+		tenantData = req.Tenant
 		// Reset client-supplied primary key so we don't accidentally
 		// insert with a chosen ID that collides with a future
 		// auto-increment value. Tenant IDs must always be DB-generated.
 		tenantData.ID = 0
+		if tenantData.KnowledgeDataPlaneMode != "" && !tenantData.KnowledgeDataPlaneMode.IsValid() {
+			c.Error(errors.NewValidationError("invalid knowledge_data_plane_mode"))
+			return
+		}
+		if connectionConfigProvided(req.ConnectionConfig) &&
+			tenantData.KnowledgeDataPlaneMode.Normalize() != types.KnowledgeDataPlaneDedicated {
+			// Binding a dedicated plane only means something for a dedicated
+			// workspace. Dropping the connection silently would leave the
+			// knowledge data on the shared plane while the caller believes it
+			// was isolated.
+			c.Error(errors.NewValidationError(
+				"connection_config requires knowledge_data_plane_mode=dedicated"))
+			return
+		}
+		if tenantData.KnowledgeDataPlaneMode.Normalize() == types.KnowledgeDataPlaneDedicated {
+			// The workspace is created in its final mode. Its knowledge plane
+			// fails closed until a store row exists, so nothing can write
+			// knowledge rows to the control plane in the window before the
+			// connection is bound — which is what makes binding in the same
+			// request safe.
+			tenantData.KnowledgeDataPlaneMode = types.KnowledgeDataPlaneDedicated
+			if connectionConfigProvided(req.ConnectionConfig) {
+				if h.dataPlaneManager == nil {
+					c.Error(errors.NewInternalServerError("dedicated data planes are not available"))
+					return
+				}
+				dataPlaneConfig = req.ConnectionConfig
+			}
+		}
 	} else {
 		// Self-service path: a regular user can only set name and
 		// description. Everything else is server-generated by
@@ -322,9 +400,21 @@ func (h *TenantHandler) CreateTenant(c *gin.Context) {
 			}
 		}
 
+		// An explicit request wins; otherwise the account's registration
+		// choice (persisted in users.preferences) is the default. The
+		// cross-tenant catalog-manager path above keeps its full payload.
+		mode := req.KnowledgeDataPlaneMode
+		if mode == "" && caller.Preferences.DefaultKnowledgeDataPlaneMode != nil {
+			mode = *caller.Preferences.DefaultKnowledgeDataPlaneMode
+		}
+		if mode != "" && !mode.IsValid() {
+			c.Error(errors.NewValidationError("invalid knowledge_data_plane_mode"))
+			return
+		}
 		tenantData = types.Tenant{
-			Name:        strings.TrimSpace(req.Name),
-			Description: strings.TrimSpace(req.Description),
+			Name:                   strings.TrimSpace(req.Name),
+			Description:            strings.TrimSpace(req.Description),
+			KnowledgeDataPlaneMode: mode.Normalize(),
 		}
 	}
 
@@ -435,6 +525,40 @@ func (h *TenantHandler) CreateTenant(c *gin.Context) {
 		createdTenant.ID,
 		secutils.SanitizeForLog(createdTenant.Name),
 	)
+
+	// Bind the dedicated data plane in the same request. The workspace already
+	// exists in dedicated mode without a store row, so its knowledge plane is
+	// closed until Bind succeeds; a failure leaves nothing to undo except the
+	// workspace itself.
+	if dataPlaneConfig != nil {
+		if err := h.dataPlaneManager.Bind(ctx, createdTenant.ID, *dataPlaneConfig, caller.ID); err != nil {
+			logger.Errorf(ctx, "Failed to bind dedicated data plane for tenant %d: %v — rolling back",
+				createdTenant.ID, err)
+			// The rollback must survive a caller that disconnected while the
+			// external PostgreSQL was being migrated, and it must drop the
+			// Owner membership as well: a membership row for a deleted
+			// workspace still counts against the self-service quota.
+			rollbackCtx := context.WithoutCancel(ctx)
+			if h.memberService != nil && !platformCaller {
+				if rmErr := h.memberService.RemoveMember(rollbackCtx, caller.ID, createdTenant.ID); rmErr != nil {
+					logger.Errorf(rollbackCtx,
+						"Rollback RemoveMember failed for tenant %d: %v", createdTenant.ID, rmErr)
+				}
+			}
+			if delErr := h.service.DeleteTenant(rollbackCtx, createdTenant.ID); delErr != nil {
+				logger.Errorf(rollbackCtx,
+					"Rollback DeleteTenant failed for tenant %d: %v", createdTenant.ID, delErr)
+			}
+			// The raw error can carry the target host, user name and DSN
+			// fragments from the migration or probe; it stays in the log.
+			if stderrors.Is(err, dataplane.ErrInvalidConfig) {
+				c.Error(errors.NewValidationError("invalid connection configuration"))
+				return
+			}
+			c.Error(errors.NewInternalServerError("Failed to bind dedicated data plane"))
+			return
+		}
+	}
 
 	// data carries the created tenant. When the legacy auto-create-key
 	// behaviour is enabled we embed the plaintext token as data.api_key so
@@ -1118,6 +1242,14 @@ func (h *TenantHandler) DeleteTenant(c *gin.Context) {
 			c.Error(errors.NewInternalServerError("Failed to delete workspace").WithDetails(err.Error()))
 		}
 		return
+	}
+	// Release the deleted tenant's dedicated pool and mark its plane disabled
+	// so no maintenance path reopens it. Best-effort: the tenant row is
+	// already gone, and routers refuse a deleted tenant on their own.
+	if h.dataPlaneManager != nil {
+		if err := h.dataPlaneManager.Retire(ctx, id); err != nil {
+			logger.Warnf(ctx, "Failed to retire data plane of deleted workspace %d: %v", id, err)
+		}
 	}
 
 	logger.Infof(ctx, "Workspace deleted successfully, ID: %d", id)

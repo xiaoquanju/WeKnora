@@ -302,6 +302,20 @@
                   @enter="handleRegister" />
               </t-form-item>
 
+              <t-form-item v-if="!inviteToken" :label="$t('auth.dataPlaneMode')" name="knowledge_data_plane_mode">
+                <div class="data-plane-field">
+                  <t-radio-group v-model="registerDataPlaneMode" variant="outline" class="data-plane-radio-group">
+                    <t-radio-button value="shared">{{ $t('auth.dataPlaneShared') }}</t-radio-button>
+                    <t-radio-button value="dedicated">{{ $t('auth.dataPlaneDedicated') }}</t-radio-button>
+                  </t-radio-group>
+                  <p class="data-plane-hint">
+                    {{ registerDataPlaneMode === 'dedicated'
+                      ? $t('auth.dataPlaneDedicatedHint')
+                      : $t('auth.dataPlaneSharedHint') }}
+                  </p>
+                </div>
+              </t-form-item>
+
               <t-button type="submit" theme="primary" size="large" block :loading="loading" class="submit-button">
                 {{ loading ? $t('auth.registering') : $t('auth.register') }}
               </t-button>
@@ -464,6 +478,8 @@ const registerData = reactive<{ [key: string]: any }>({
   confirmPassword: ''
 })
 
+const registerDataPlaneMode = ref<'shared' | 'dedicated'>('shared')
+
 // Login form validation rules
 const formRules = computed(() => ({
   email: [
@@ -511,6 +527,7 @@ const toggleMode = () => {
   Object.keys(registerData).forEach(key => {
     (registerData as any)[key] = ''
   })
+  registerDataPlaneMode.value = 'shared'
 }
 
 // Toggle language menu
@@ -573,6 +590,7 @@ const persistLoginResponse = async (response: any, skipRedirect = false) => {
         id: String(activeTenant.id) || '',
         name: activeTenant.name || '',
         owner_id: response.user.id || '',
+        knowledge_data_plane_mode: activeTenant.knowledge_data_plane_mode,
         created_at: activeTenant.created_at || new Date().toISOString(),
         updated_at: activeTenant.updated_at || new Date().toISOString()
       })
@@ -740,7 +758,8 @@ const handleRegister = async () => {
     const response = await register({
       username: registerData.username,
       email: registerData.email,
-      password: registerData.password
+      password: registerData.password,
+      knowledge_data_plane_mode: registerDataPlaneMode.value
     })
 
     if (response.success) {
@@ -754,6 +773,7 @@ const handleRegister = async () => {
       Object.keys(registerData).forEach(key => {
         (registerData as any)[key] = ''
       })
+      registerDataPlaneMode.value = 'shared'
     } else {
       MessagePlugin.error(response.message || t('auth.registerFailed'))
     }
@@ -1529,6 +1549,38 @@ onMounted(async () => {
   :deep(.t-form-item__control) {
     width: 100%;
   }
+}
+
+.data-plane-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.data-plane-radio-group {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+
+  :deep(.t-radio-button) {
+    flex: 1 1 0;
+    width: 50%;
+    min-width: 0;
+    height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 12px;
+    text-align: center;
+  }
+}
+
+.data-plane-hint {
+  margin: 0;
+  font-size: var(--app-text-sm);
+  line-height: 1.5;
+  color: var(--td-text-color-secondary);
 }
 
 .submit-button {

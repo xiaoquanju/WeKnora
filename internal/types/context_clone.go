@@ -113,6 +113,12 @@ var contextCloneAcrossDetach = map[ContextKey]bool{
 	// Where the run's grants live. Dropping it only asks again.
 	GrantScopeContextKey:         true,
 	StandingGrantScopeContextKey: true,
+	// The routable-ID reachability guard: a restriction. Dropping it would let
+	// work detached from a request open any dedicated tenant's pool with an
+	// ID the caller crafted. Every input the guard checks (caller, grants,
+	// tenant) survives a detach as well, so keeping it cannot refuse work the
+	// request itself was allowed to do.
+	DataPlaneIDGuardContextKey: true,
 
 	// ---- Deliberately does not survive a detach ----
 	//

@@ -367,6 +367,27 @@ func TestKBCreatorLookupFromKBPath_OwnerMatchReturnsCreatorID(t *testing.T) {
 	}
 }
 
+func TestValidateWikiKB_ReturnsOwnerTenant(t *testing.T) {
+	// A shared KB is reached with the caller's tenant in the Gin context, yet
+	// rows created under it must carry (and route by) the owner's tenant.
+	h := &WikiPageHandler{kbService: &stubKBService{
+		get: func(_ context.Context, _ string) (*types.KnowledgeBase, error) {
+			kb := &types.KnowledgeBase{ID: "kb-1", TenantID: 999}
+			kb.IndexingStrategy.WikiEnabled = true
+			return kb, nil
+		},
+	}}
+	c := newWikiLookupCtx(t, 1, "kb-1")
+	c.Set(types.TenantIDContextKey.String(), uint64(1))
+	kbID, tenantID, err := h.validateWikiKB(c)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if kbID != "kb-1" || tenantID != 999 {
+		t.Fatalf("expected kb-1 owned by 999, got %q / %d", kbID, tenantID)
+	}
+}
+
 // stubChunkService stands in for interfaces.ChunkService for the
 // chunk-id-driven lookup. Only GetChunkByIDOnly is stubbed; everything
 // else panics on contact so a future refactor that broadens the

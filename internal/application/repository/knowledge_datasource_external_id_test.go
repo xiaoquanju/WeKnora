@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,4 +83,37 @@ func TestHardDeleteKnowledge(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Unscoped().Model(&struct{}{}).Table("knowledges").Where("id = ?", id).Count(&count).Error)
 	assert.Equal(t, int64(0), count)
+}
+
+// The ledger is control-plane state with no cascade to the knowledge plane, so
+// a hard delete has to clear it explicitly — and only for the deleted document.
+func TestHardDeleteKnowledgeClearsWikiIngestLedger(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+	ctx := context.Background()
+
+	const tenantID uint64 = 53
+	kbID := uuid.New().String()
+	deletedID := uuid.New().String()
+	keptID := uuid.New().String()
+
+	for _, knowledgeID := range []string{deletedID, keptID} {
+		require.NoError(t, db.Create(&types.WikiIngestResult{
+			KnowledgeID:     knowledgeID,
+			TenantID:        tenantID,
+			KnowledgeBaseID: kbID,
+			SourceAttempt:   1,
+			PendingOpID:     7,
+			Status:          "running",
+		}).Error)
+	}
+
+	require.NoError(t, repo.HardDeleteKnowledge(ctx, tenantID, deletedID))
+
+	var remaining []string
+	require.NoError(t, db.Model(&types.WikiIngestResult{}).
+		Where("tenant_id = ?", tenantID).
+		Order("knowledge_id").
+		Pluck("knowledge_id", &remaining).Error)
+	assert.Equal(t, []string{keptID}, remaining)
 }

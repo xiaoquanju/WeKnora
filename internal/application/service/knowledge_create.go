@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	werrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/infrastructure/chunker"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
@@ -20,7 +21,6 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
-	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 )
 
@@ -183,7 +183,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	// Prepare knowledge record
 	logger.Info(ctx, "Preparing knowledge record")
 	knowledge := &types.Knowledge{
-		ID:               uuid.New().String(),
+		ID:               dataplaneid.NewKnowledgeID(tenantID),
 		TenantID:         tenantID,
 		KnowledgeBaseID:  kbID,
 		Type:             "file",
@@ -426,7 +426,7 @@ func (s *knowledgeService) createKnowledgeFromURL(ctx context.Context,
 	// Create knowledge record
 	logger.Info(ctx, "Creating knowledge record")
 	knowledge := &types.Knowledge{
-		ID:               uuid.New().String(),
+		ID:               dataplaneid.NewKnowledgeID(tenantID),
 		TenantID:         tenantID,
 		KnowledgeBaseID:  kbID,
 		Type:             "url",
@@ -663,7 +663,7 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 
 	// Create knowledge record
 	knowledge := &types.Knowledge{
-		ID:               uuid.New().String(),
+		ID:               dataplaneid.NewKnowledgeID(tenantID),
 		TenantID:         tenantID,
 		KnowledgeBaseID:  kbID,
 		Type:             "file_url",
@@ -949,7 +949,7 @@ func (s *knowledgeService) createKnowledgeFromPassageInternal(ctx context.Contex
 		logger.Info(ctx, "Creating knowledge record")
 	}
 	knowledge := &types.Knowledge{
-		ID:               uuid.New().String(),
+		ID:               dataplaneid.NewKnowledgeID(ctx.Value(types.TenantIDContextKey).(uint64)),
 		TenantID:         ctx.Value(types.TenantIDContextKey).(uint64),
 		KnowledgeBaseID:  kbID,
 		Type:             "passage",

@@ -113,6 +113,26 @@ func NewCompositeRetrieveEngine(
 	return &CompositeRetrieveEngine{engineInfos: slices.Collect(maps.Values(engineInfos))}, nil
 }
 
+// NewCompositeRetrieveEngineForService wraps a single engine service in a
+// composite. Used by the dedicated knowledge data plane, where the engine is
+// built against that tenant's own PostgreSQL instead of the process-wide
+// registry of env/vector-store engines.
+func NewCompositeRetrieveEngineForService(svc interfaces.RetrieveEngineService) (*CompositeRetrieveEngine, error) {
+	if svc == nil {
+		return nil, errors.New("retrieve engine service is nil")
+	}
+	supported := svc.Support()
+	if len(supported) == 0 {
+		return nil, fmt.Errorf("retrieval engine %s supports no retriever type", svc.EngineType())
+	}
+	return &CompositeRetrieveEngine{
+		engineInfos: []*engineInfo{{
+			retrieveEngine: svc,
+			retrieverType:  slices.Clone(supported),
+		}},
+	}, nil
+}
+
 // SupportRetriever checks if a retriever type is supported by any of the registered engines
 func (c *CompositeRetrieveEngine) SupportRetriever(r types.RetrieverType) bool {
 	for _, engineInfo := range c.engineInfos {

@@ -71,6 +71,9 @@ func setupKnowledgeTestDB(t *testing.T) *gorm.DB {
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, db.Exec(knowledgesTestDDL).Error)
 	require.NoError(t, db.AutoMigrate(&types.KnowledgeProcessingSpan{}))
+	// Hard deletes also clear the control-plane Wiki ingest ledger, which has no
+	// cascade to the knowledge plane.
+	require.NoError(t, db.AutoMigrate(&types.WikiIngestResult{}))
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return db
 }

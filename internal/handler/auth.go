@@ -214,6 +214,16 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
+	// Validate the requested knowledge data plane mode. Empty keeps the
+	// historical shared default; anything other than shared/dedicated is a
+	// client error rather than silently coerced.
+	if req.KnowledgeDataPlaneMode != "" && !req.KnowledgeDataPlaneMode.IsValid() {
+		logger.Error(ctx, "Invalid knowledge data plane mode in registration request")
+		c.Error(errors.NewValidationError("invalid knowledge_data_plane_mode"))
+		return
+	}
+	req.KnowledgeDataPlaneMode = req.KnowledgeDataPlaneMode.Normalize()
+
 	// Validate password against the runtime policy (DB system_settings
 	// first). Register itself does not enforce this because OIDC
 	// auto-provision uses an untyped random secret the user never types.
@@ -715,6 +725,10 @@ type updateMyPreferencesRequest struct {
 	// login, not here. Nil = field omitted from the PATCH and stays
 	// untouched.
 	LastActiveTenantID *uint64 `json:"last_active_tenant_id"`
+	// DefaultKnowledgeDataPlaneMode sets the account's default mode for
+	// self-service workspace creation. Only shared/dedicated are accepted;
+	// omitting the key keeps the existing preference untouched.
+	DefaultKnowledgeDataPlaneMode *string `json:"default_knowledge_data_plane_mode" binding:"omitempty,oneof=shared dedicated"`
 }
 
 // UpdateMyPreferences godoc
@@ -750,6 +764,10 @@ func (h *AuthHandler) UpdateMyPreferences(c *gin.Context) {
 	patch := types.UserPreferences{
 		LastActiveTenantID:        req.LastActiveTenantID,
 		BrowserSearchInstructions: req.BrowserSearchInstructions,
+	}
+	if req.DefaultKnowledgeDataPlaneMode != nil {
+		mode := types.KnowledgeDataPlaneMode(*req.DefaultKnowledgeDataPlaneMode)
+		patch.DefaultKnowledgeDataPlaneMode = &mode
 	}
 	prefs, err := h.userService.UpdateUserPreferences(ctx, user.ID, patch)
 	if err != nil {

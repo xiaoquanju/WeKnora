@@ -35,6 +35,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"gorm.io/gorm"
@@ -169,6 +170,10 @@ type spanTracker struct {
 	// sweep can tell "actively running long stage" from "abandoned".
 	// nil-safe — when missing (test harness) the heartbeat is skipped.
 	db *gorm.DB
+	// router resolves the knowledge plane that owns a document row. Spans
+	// themselves stay on the control plane; only the heartbeat UPDATE and the
+	// document lookups behind it cross to the knowledge plane.
+	router interfaces.DataPlaneRouter
 
 	// startsMu guards the in-process duration cache. Cross-process
 	// workers won't find their parent's start here — that's fine,
@@ -183,12 +188,21 @@ type spanTracker struct {
 // is optional too: it's used only for the housekeeping heartbeat (see
 // touchKnowledgeHeartbeat) and a nil db just disables that side-channel.
 func NewSpanTracker(repo repository.KnowledgeSpanRepository, db *gorm.DB) SpanTracker {
+	return NewSpanTrackerWithRouter(repo, db, nil)
+}
+
+// NewSpanTrackerWithRouter routes the heartbeat UPDATE to the knowledge plane
+// that owns the document. A nil router keeps every tenant on db.
+func NewSpanTrackerWithRouter(
+	repo repository.KnowledgeSpanRepository, db *gorm.DB, router interfaces.DataPlaneRouter,
+) SpanTracker {
 	if repo == nil {
 		return noopSpanTracker{}
 	}
 	return &spanTracker{
 		repo:   repo,
 		db:     db,
+		router: router,
 		starts: make(map[string]time.Time),
 	}
 }
@@ -226,7 +240,12 @@ func (t *spanTracker) touchKnowledgeHeartbeat(ctx context.Context, knowledgeID, 
 	if kind != types.SpanKindRoot && kind != types.SpanKindStage {
 		return
 	}
-	if err := t.db.WithContext(ctx).Model(&types.Knowledge{}).
+	db, _, err := t.knowledgeDB(ctx, knowledgeID)
+	if err != nil {
+		logger.Warnf(ctx, "[SpanTracker] heartbeat routing failed kid=%s: %v", knowledgeID, err)
+		return
+	}
+	if err := db.WithContext(ctx).Model(&types.Knowledge{}).
 		Where("id = ?", knowledgeID).
 		Update("updated_at", time.Now().UTC()).Error; err != nil {
 		// Don't log every failure — heartbeat is best-effort and
@@ -234,6 +253,16 @@ func (t *spanTracker) touchKnowledgeHeartbeat(ctx context.Context, knowledgeID, 
 		// warn level is enough for ops to spot a chronic outage.
 		logger.Warnf(ctx, "[SpanTracker] heartbeat update failed kid=%s: %v", knowledgeID, err)
 	}
+}
+
+// knowledgeDB resolves the plane that owns a document row. A legacy UUID is
+// not routable and stays on the control-plane database, exactly like every
+// other ID-only lookup.
+func (t *spanTracker) knowledgeDB(ctx context.Context, knowledgeID string) (*gorm.DB, uint64, error) {
+	if t.router == nil {
+		return t.db, 0, nil
+	}
+	return t.router.ForKnowledgeID(ctx, knowledgeID)
 }
 
 func newSpanID() string {

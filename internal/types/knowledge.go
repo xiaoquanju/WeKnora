@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"gorm.io/gorm"
 )
 
@@ -194,6 +194,12 @@ type Knowledge struct {
 	// (summary + question + graph chunks). Only meaningful while
 	// ParseStatus == "finalizing"; defaults to 0 in any terminal state.
 	PendingSubtasksCount int `json:"pending_subtasks_count" gorm:"type:int;not null;default:0"`
+	// ParseAttempt is the fencing token of the parse attempts: the highest
+	// attempt number allocated for this row. It lives on the row it guards so
+	// a dedicated knowledge plane can check it without the control-plane span
+	// fence. Read-only for GORM: only the monotonic stamp in the repository may
+	// write it, so saving a stale struct can never move it backwards.
+	ParseAttempt int `json:"-" gorm:"column:parse_attempt;type:int;not null;default:0;<-:false"`
 	// Summary status for async summary generation
 	SummaryStatus string `json:"summary_status"     gorm:"type:varchar(32);default:none" extensions:"x-agent"`
 	// Profile is the structured companion of Description: a one-line gist,
@@ -311,7 +317,9 @@ func (k *Knowledge) GetMetadata() map[string]string {
 // BeforeCreate initializes required defaults for new Knowledge entities.
 func (k *Knowledge) BeforeCreate(tx *gorm.DB) (err error) {
 	if k.ID == "" {
-		k.ID = uuid.New().String()
+		// Data-plane IDs must be tenant-routable so ID-only lookups can pick
+		// the owning database without a control-plane side index.
+		k.ID = dataplaneid.NewKnowledgeID(k.TenantID)
 	}
 	// JSON.Value returns SQL NULL for an empty value. PostgreSQL's column
 	// default is not applied when GORM explicitly inserts that NULL, so keep the

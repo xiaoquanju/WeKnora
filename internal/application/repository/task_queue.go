@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/database/dialect"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -16,13 +17,25 @@ import (
 )
 
 // taskPendingOpsRepository implements interfaces.TaskPendingOpsRepository.
+//
+// The queue itself is control-plane. The router is only needed by the few
+// methods that also touch a knowledge-plane row inside the same logical step.
 type taskPendingOpsRepository struct {
-	db *gorm.DB
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
 }
 
 // NewTaskPendingOpsRepository constructs a GORM-backed implementation.
 func NewTaskPendingOpsRepository(db *gorm.DB) interfaces.TaskPendingOpsRepository {
 	return &taskPendingOpsRepository{db: db}
+}
+
+// NewTaskPendingOpsRepositoryWithRouter constructs a data-plane-aware
+// implementation for the methods that cross into the knowledge plane.
+func NewTaskPendingOpsRepositoryWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter,
+) interfaces.TaskPendingOpsRepository {
+	return &taskPendingOpsRepository{db: db, router: router}
 }
 
 // Enqueue inserts a single op. Callers must populate TenantID/TaskType/
@@ -181,42 +194,118 @@ func (r *taskPendingOpsRepository) SeedKnowledgeFinalizingWithPendingOp(
 		return false, errors.New("task pending ops: finalizing seed requires knowledge_base scope")
 	}
 
-	return commitPostProcess(r.db.WithContext(ctx), knowledgeID, attempt, func(tx *gorm.DB) (bool, error) {
-		query := tx.Model(&types.KnowledgeBase{}).
-			Select("id").
-			Where("id = ? AND tenant_id = ?", op.ScopeID, op.TenantID)
-		if dialect.IsPostgres(tx) {
-			query = query.Clauses(clause.Locking{Strength: "SHARE"})
-		}
-		var kb types.KnowledgeBase
-		if err := query.Take(&kb).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return false, nil
+	// The attempt fence and the KB guard are control-plane, the status CAS is
+	// knowledge-plane and the outbox row must only exist once the CAS won.
+	// A shared tenant keeps all three steps in one transaction, so a failed
+	// insert rolls the CAS back. A dedicated tenant fences first, commits the
+	// CAS, then records the durable handoff; if that last step fails the CAS is
+	// compensated so a finalizing row never exists without its operation.
+	// Only a dedicated plane commits the CAS separately. On a shared tenant the
+	// failed insert already rolled the CAS back in the same transaction, and a
+	// "revert" there could only clobber a seed another worker committed since.
+	dedicated, err := dedicatedPlane(ctx, r.router, op.TenantID)
+	if err != nil {
+		return false, err
+	}
+	promoted := false
+	var insertErr error
+	err = runPlaneSteps(ctx, r.router, r.db, op.TenantID,
+		controlStep(func(control *gorm.DB) error {
+			valid, err := lockDeliveryAttempt(control, knowledgeID, attempt)
+			if err != nil {
+				return err
 			}
-			return false, err
+			if !valid {
+				return errSkipParseOwner
+			}
+			query := control.Model(&types.KnowledgeBase{}).
+				Select("id").
+				Where("id = ? AND tenant_id = ?", op.ScopeID, op.TenantID)
+			if dialect.IsPostgres(control) {
+				query = query.Clauses(clause.Locking{Strength: "SHARE"})
+			}
+			var kb types.KnowledgeBase
+			if err := query.Take(&kb).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errSkipParseOwner
+				}
+				return err
+			}
+			return nil
+		}),
+		dataStep(func(tx *gorm.DB) error {
+			if err := fenceParseAttempt(tx, knowledgeID, attempt); err != nil {
+				return err
+			}
+			res := tx.Model(&types.Knowledge{}).
+				Where(
+					"id = ? AND tenant_id = ? AND knowledge_base_id = ? AND parse_status = ?",
+					knowledgeID, op.TenantID, op.ScopeID, types.ParseStatusProcessing,
+				).
+				Updates(map[string]interface{}{
+					"parse_status":           types.ParseStatusFinalizing,
+					"pending_subtasks_count": expectedSubtasks,
+					"updated_at":             time.Now().UTC(),
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			promoted = res.RowsAffected > 0
+			return nil
+		}),
+		controlStep(func(control *gorm.DB) error {
+			if !promoted {
+				return nil
+			}
+			insertErr = control.Create(op).Error
+			return insertErr
+		}),
+	)
+	if err != nil && !errors.Is(err, errSkipParseOwner) {
+		if dedicated && promoted && insertErr != nil {
+			r.revertFinalizingSeed(ctx, knowledgeID, op, expectedSubtasks, attempt)
 		}
+		return false, err
+	}
+	if !promoted {
+		return false, nil
+	}
+	return true, nil
+}
 
-		res := tx.Model(&types.Knowledge{}).
-			Where(
-				"id = ? AND tenant_id = ? AND knowledge_base_id = ? AND parse_status = ?",
-				knowledgeID, op.TenantID, op.ScopeID, types.ParseStatusProcessing,
-			).
-			Updates(map[string]interface{}{
-				"parse_status":           types.ParseStatusFinalizing,
-				"pending_subtasks_count": expectedSubtasks,
-				"updated_at":             time.Now().UTC(),
-			})
-		if res.Error != nil {
-			return false, res.Error
-		}
-		if res.RowsAffected == 0 {
-			return false, nil
-		}
-		if err := tx.Create(op).Error; err != nil {
-			return false, err
-		}
-		return true, nil
-	})
+// revertFinalizingSeed undoes a committed CAS whose outbox insert failed. The
+// guard keeps it from touching a row another worker has since re-seeded: a
+// newer attempt stamped on the row owns it even when it seeded the same
+// number of subtasks.
+//
+// Failures are logged, not returned: the caller already reports the insert
+// error, and a document left in `finalizing` without its operation is exactly
+// what housekeeping Sweep A fails later. Swallowing the error silently used to
+// hide a lost document behind an ordinary-looking enqueue failure.
+func (r *taskPendingOpsRepository) revertFinalizingSeed(
+	ctx context.Context, knowledgeID string, op *types.TaskPendingOp, expectedSubtasks, attempt int,
+) {
+	data, err := dbForTenant(ctx, r.router, r.db, op.TenantID)
+	if err != nil {
+		logger.Warnf(ctx,
+			"Failed to resolve the knowledge plane to revert the finalizing seed of %s: %v", knowledgeID, err)
+		return
+	}
+	query := data.WithContext(ctx).Model(&types.Knowledge{}).
+		Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND parse_status = ?"+
+			" AND pending_subtasks_count = ?",
+			knowledgeID, op.TenantID, op.ScopeID, types.ParseStatusFinalizing, expectedSubtasks)
+	if attempt > 0 {
+		query = query.Where("parse_attempt <= ?", attempt)
+	}
+	if err := query.
+		Updates(map[string]interface{}{
+			"parse_status":           types.ParseStatusProcessing,
+			"pending_subtasks_count": 0,
+			"updated_at":             time.Now().UTC(),
+		}).Error; err != nil {
+		logger.Warnf(ctx, "Failed to revert the finalizing seed of %s: %v", knowledgeID, err)
+	}
 }
 
 // PeekBatch returns up to `limit` rows for the (task_type, scope, scope_id)
@@ -454,15 +543,38 @@ func (r *taskPendingOpsRepository) DeleteByScope(ctx context.Context, scope, sco
 }
 
 // DrainUnclaimedAndRelease deletes the lane's op rows for documents no live
-// batch holds and releases each such document's finalizing slot, in one
-// transaction: a failed release rolls the delete back so a retry finds the
-// rows again. A document with any freshly claimed row in the lane (whatever
-// its op) is skipped whole, matching ClaimBatch's per-key claim, since the
-// live batch will release it. Returns the released dedup keys.
+// batch holds and releases each such document's finalizing slot. A document
+// with any freshly claimed row in the lane (whatever its op) is skipped whole,
+// matching ClaimBatch's per-key claim, since the live batch will release it.
+// Returns the released dedup keys.
+//
+// The queue rows are control-plane and the finalizing counters are
+// knowledge-plane, so a dedicated tenant cannot delete and release in one
+// transaction: the delete (and any archival) commits first and the release
+// follows, so a failed release leaves the document finalizing instead of
+// double-releasing a newer counter. A shared tenant still runs both inside one
+// transaction, where a failed release rolls the delete back.
 func (r *taskPendingOpsRepository) DrainUnclaimedAndRelease(
 	ctx context.Context, taskType, scope, scopeID, op string, staleBefore time.Time,
 ) ([]string, error) {
 	return r.drainUnclaimed(ctx, taskType, scope, scopeID, op, staleBefore, nil)
+}
+
+// laneTenants resolves the tenants that own rows in one queue lane. A lane is
+// keyed by (task_type, scope, scope_id) and a scope id belongs to exactly one
+// tenant, so this normally yields a single id; iterating keeps a malformed lane
+// from being drained against the wrong plane.
+func (r *taskPendingOpsRepository) laneTenants(
+	ctx context.Context, taskType, scope, scopeID string,
+) ([]uint64, error) {
+	var tenantIDs []uint64
+	if err := r.db.WithContext(ctx).Model(&types.TaskPendingOp{}).
+		Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
+		Distinct().Pluck("tenant_id", &tenantIDs).Error; err != nil {
+		return nil, err
+	}
+	slices.Sort(tenantIDs)
+	return tenantIDs, nil
 }
 
 func (r *taskPendingOpsRepository) drainUnclaimed(
@@ -473,57 +585,118 @@ func (r *taskPendingOpsRepository) drainUnclaimed(
 		return nil, errors.New("task pending ops: task_type, scope, scope_id and op are required")
 	}
 	staleBefore = staleBefore.UTC()
+	tenantIDs, err := r.laneTenants(ctx, taskType, scope, scopeID)
+	if err != nil {
+		return nil, err
+	}
 	var keys []string
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Lock exactly the rows we will remove. A concurrent enqueue or a fresh
-		// claim must never be swept up after the recovery snapshots are saved.
-		lane := func() *gorm.DB {
-			return tx.Model(&types.TaskPendingOp{}).
-				Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID)
+	for _, tenantID := range tenantIDs {
+		released, err := r.drainUnclaimedForTenant(
+			ctx, tenantID, taskType, scope, scopeID, op, staleBefore, beforeDelete,
+		)
+		if err != nil {
+			return nil, err
 		}
-		live := lane().Select("dedup_key").Where("claimed_at >= ?", staleBefore)
-		var rows []struct {
-			ID       int64
-			DedupKey string
-		}
-		query := lane().Select("id, dedup_key").
-			Where("op = ? AND (claimed_at IS NULL OR claimed_at < ?)", op, staleBefore).
-			Where("dedup_key NOT IN (?)", live).Order("id ASC")
-		if dialect.IsPostgres(tx) {
-			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		if err := query.Find(&rows).Error; err != nil {
-			return err
-		}
-		// Bound the number of SQL parameters even when a large KB is disabled.
-		for batch := range slices.Chunk(rows, 500) {
-			ids := make([]int64, len(batch))
-			for i, row := range batch {
-				ids[i] = row.ID
+		keys = append(keys, released...)
+	}
+	return keys, nil
+}
+
+func (r *taskPendingOpsRepository) drainUnclaimedForTenant(
+	ctx context.Context, tenantID uint64, taskType, scope, scopeID, op string, staleBefore time.Time,
+	beforeDelete func(*gorm.DB, []int64) error,
+) ([]string, error) {
+	var keys []string
+	dedicated, err := dedicatedPlane(ctx, r.router, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	// attempts records, per released document, the newest attempt seen under
+	// the control step. A dedicated plane releases in a later transaction, and
+	// a newer attempt stamped in between owns the counter being drained.
+	attempts := map[string]int{}
+	err = runPlaneSteps(ctx, r.router, r.db, tenantID,
+		controlStep(func(tx *gorm.DB) error {
+			// Lock exactly the rows we will remove. A concurrent enqueue or a fresh
+			// claim must never be swept up after the recovery snapshots are saved.
+			lane := func() *gorm.DB {
+				return tx.Model(&types.TaskPendingOp{}).
+					Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID)
 			}
-			if beforeDelete != nil {
-				if err := beforeDelete(tx, ids); err != nil {
+			live := lane().Select("dedup_key").Where("claimed_at >= ?", staleBefore)
+			var rows []struct {
+				ID       int64
+				DedupKey string
+			}
+			query := lane().Select("id, dedup_key").
+				Where("tenant_id = ?", tenantID).
+				Where("op = ? AND (claimed_at IS NULL OR claimed_at < ?)", op, staleBefore).
+				Where("dedup_key NOT IN (?)", live).Order("id ASC")
+			if dialect.IsPostgres(tx) {
+				query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			if err := query.Find(&rows).Error; err != nil {
+				return err
+			}
+			// Bound the number of SQL parameters even when a large KB is disabled.
+			for batch := range slices.Chunk(rows, 500) {
+				ids := make([]int64, len(batch))
+				for i, row := range batch {
+					ids[i] = row.ID
+				}
+				if beforeDelete != nil {
+					if err := beforeDelete(tx, ids); err != nil {
+						return err
+					}
+				}
+				if err := tx.Where("id IN ?", ids).Delete(&types.TaskPendingOp{}).Error; err != nil {
 					return err
 				}
 			}
-			if err := tx.Where("id IN ?", ids).Delete(&types.TaskPendingOp{}).Error; err != nil {
-				return err
+			seen := make(map[string]struct{}, len(rows))
+			for _, row := range rows {
+				key := row.DedupKey
+				if _, ok := seen[key]; ok || key == "" {
+					continue
+				}
+				seen[key] = struct{}{}
+				keys = append(keys, key)
 			}
-		}
-		seen := make(map[string]struct{}, len(rows))
-		for _, row := range rows {
-			key := row.DedupKey
-			if _, ok := seen[key]; ok || key == "" {
-				continue
+			if !dedicated || len(keys) == 0 {
+				return nil
 			}
-			seen[key] = struct{}{}
-			if _, err := finalizeSubtask(tx, key); err != nil {
-				return fmt.Errorf("release finalizing slot for %s: %w", key, err)
+			for batch := range slices.Chunk(keys, 500) {
+				var rows []struct {
+					KnowledgeID string
+					Attempt     int
+				}
+				if err := tx.Model(&types.KnowledgeProcessingSpan{}).
+					Select("knowledge_id, MAX(attempt) AS attempt").
+					Where("knowledge_id IN ?", batch).Group("knowledge_id").
+					Scan(&rows).Error; err != nil {
+					return err
+				}
+				for _, row := range rows {
+					attempts[row.KnowledgeID] = row.Attempt
+				}
 			}
-			keys = append(keys, key)
-		}
-		return nil
-	})
+			return nil
+		}),
+		dataStep(func(data *gorm.DB) error {
+			for _, key := range keys {
+				if err := fenceParseAttempt(data, key, attempts[key]); err != nil {
+					if errors.Is(err, errSkipParseOwner) {
+						continue
+					}
+					return fmt.Errorf("fence finalizing slot for %s: %w", key, err)
+				}
+				if _, err := finalizeSubtask(data, key); err != nil {
+					return fmt.Errorf("release finalizing slot for %s: %w", key, err)
+				}
+			}
+			return nil
+		}),
+	)
 	if err != nil {
 		return nil, err
 	}

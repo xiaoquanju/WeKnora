@@ -3,6 +3,8 @@ import i18n from '@/i18n'
 
 const t = (key: string) => i18n.global.t(key)
 
+export type KnowledgeDataPlaneMode = 'shared' | 'dedicated'
+
 // 用户登录接口
 export interface LoginRequest {
   email: string
@@ -32,6 +34,7 @@ export interface LoginResponse {
     business: string
     storage_quota: number
     storage_used: number
+    knowledge_data_plane_mode?: KnowledgeDataPlaneMode
     created_at: string
     updated_at: string
   } | null
@@ -46,6 +49,7 @@ export interface LoginResponse {
     business?: string
     storage_quota?: number
     storage_used?: number
+    knowledge_data_plane_mode?: KnowledgeDataPlaneMode
     created_at?: string
     updated_at?: string
   } | null
@@ -73,6 +77,7 @@ export interface RegisterRequest {
   username: string
   email: string
   password: string
+  knowledge_data_plane_mode?: KnowledgeDataPlaneMode
 }
 
 export interface RegisterResponse {
@@ -175,6 +180,7 @@ export interface TenantInfo {
   owner_id: string
   storage_quota?: number
   storage_used?: number
+  knowledge_data_plane_mode?: KnowledgeDataPlaneMode
   created_at: string
   updated_at: string
   knowledge_bases?: KnowledgeBaseInfo[]

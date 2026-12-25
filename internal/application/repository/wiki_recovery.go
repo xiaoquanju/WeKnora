@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/database/dialect"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
 )
 
@@ -22,11 +24,24 @@ type WikiRecoveryRepository interface {
 // ErrWikiRecoveryNotReady reports missing or unfinished source artifacts.
 var ErrWikiRecoveryNotReady = errors.New("source document is not ready for Wiki recovery")
 
-type wikiRecoveryRepository struct{ db *gorm.DB }
+// wikiRecoveryRepository reads documents from the knowledge plane and the
+// durable Wiki outcome from the control plane. The two sets of rows can no
+// longer be joined, so each side is loaded separately and combined here.
+type wikiRecoveryRepository struct {
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
+}
 
 // NewWikiRecoveryRepository constructs the durable Wiki recovery repository.
 func NewWikiRecoveryRepository(db *gorm.DB) WikiRecoveryRepository {
 	return &wikiRecoveryRepository{db: db}
+}
+
+// NewWikiRecoveryRepositoryWithRouter constructs a data-plane-aware repository.
+func NewWikiRecoveryRepositoryWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter,
+) WikiRecoveryRepository {
+	return &wikiRecoveryRepository{db: db, router: router}
 }
 
 // The archive also contains KB-level asynq failures and retracts. Only a
@@ -38,83 +53,374 @@ func wikiRecoveryJSON(db *gorm.DB, field string) string {
 	return "json_extract(payload, '$." + field + "')"
 }
 
-func wikiDocumentQuery(db *gorm.DB, tenantID uint64, kbID string) *gorm.DB {
-	attempt := "COALESCE(CAST(" + wikiRecoveryJSON(db, "attempt") + " AS INTEGER), 0)"
-	return db.Table("knowledges AS k").
-		Joins(`LEFT JOIN wiki_ingest_results AS w ON w.knowledge_id=k.id AND w.tenant_id=k.tenant_id
-        AND w.knowledge_base_id=k.knowledge_base_id AND w.source_attempt >= COALESCE(
-        (SELECT MAX(a.attempt) FROM knowledge_processing_spans AS a WHERE a.knowledge_id=k.id),0)`).
-		Joins(`LEFT JOIN task_dead_letters AS d ON d.id = (
-			SELECT MAX(d.id) FROM task_dead_letters AS d
-			WHERE d.tenant_id = k.tenant_id AND d.scope_id = k.knowledge_base_id
-			AND d.scope = ? AND d.task_type = ? AND d.related_id = k.id
-			AND `+wikiRecoveryJSON(db, "op")+` = 'ingest'
-			AND (d.id=w.dead_letter_id OR (w.knowledge_id IS NULL AND `+attempt+` >= COALESCE((SELECT MAX(a.attempt)
-			FROM knowledge_processing_spans AS a WHERE a.knowledge_id = k.id), 0)))
-		)`, types.TaskScopeKnowledgeBase, types.TypeWikiIngest).
-		Joins(`LEFT JOIN knowledge_processing_spans AS s ON s.id = (
-			SELECT MAX(w.id) FROM knowledge_processing_spans AS w
-			WHERE w.knowledge_id = k.id AND w.name = 'postprocess.wiki'
-			AND w.attempt = COALESCE((SELECT MAX(a.attempt)
-			FROM knowledge_processing_spans AS a WHERE a.knowledge_id = k.id), 0)
-		)`).
-		Where("k.tenant_id = ? AND k.knowledge_base_id = ? AND k.deleted_at IS NULL", tenantID, kbID)
+// previousWikiFailure is the fixed explanation shown for a document whose
+// failure is only visible in the dead-letter archive.
+const previousWikiFailure = "Previous Wiki build failed. Check the model settings and server logs"
+
+// wikiRecoveryState is the control-plane projection one document's Wiki outcome
+// is derived from. Every field used to be a JOIN arm of a single query.
+type wikiRecoveryState struct {
+	latestAttempt int
+	result        *types.WikiIngestResult
+	deadLetter    *types.TaskDeadLetter
+	span          *wikiRecoverySpanRow
+	pending       bool
+	pageRetries   int
+	pagesDone     int
+	pagesTotal    int
 }
 
-const wikiDocumentPending = `EXISTS (SELECT 1 FROM task_pending_ops AS p
-	WHERE p.tenant_id = k.tenant_id AND p.scope_id = k.knowledge_base_id
-	AND p.scope = 'knowledge_base' AND p.task_type = 'wiki:ingest'
-	AND p.dedup_key = k.id AND p.op = 'ingest')`
+// wikiRecoverySpanRow is the subset of a span row the recovery view needs.
+type wikiRecoverySpanRow struct {
+	ID     int64
+	Status string
+}
 
-const wikiDocumentStatus = `CASE WHEN ` + wikiDocumentPending + ` THEN
-    CASE WHEN w.status='running' OR
-        ((w.status IS NULL OR (w.status='pending' AND w.attempts=0)) AND s.status = 'running')
-        THEN 'running' ELSE 'pending' END
- WHEN w.status IN ('completed','partial','failed','skipped') THEN w.status
-	WHEN d.id IS NOT NULL THEN 'failed'
-	WHEN s.status = 'done' THEN 'completed'
-	WHEN s.status = 'running' THEN 'running'
-	WHEN s.status = 'skipped' THEN 'skipped'
-	ELSE 'not_started' END`
+// loadWikiRecoveryStates resolves the control-plane Wiki outcome of every
+// requested document. It replaces the former cross-plane JOIN: spans, queue
+// rows, ingest results and dead letters all live on the control plane, while
+// the documents they describe do not.
+func loadWikiRecoveryStates(
+	control *gorm.DB, tenantID uint64, kbID string, ids []string,
+) (map[string]*wikiRecoveryState, error) {
+	states := make(map[string]*wikiRecoveryState, len(ids))
+	if len(ids) == 0 {
+		return states, nil
+	}
+	for _, id := range ids {
+		states[id] = &wikiRecoveryState{}
+	}
+
+	var attemptRows []struct {
+		KnowledgeID string `gorm:"column:knowledge_id"`
+		Attempt     int    `gorm:"column:attempt"`
+	}
+	if err := control.Model(&types.KnowledgeProcessingSpan{}).
+		Select("knowledge_id, MAX(attempt) AS attempt").
+		Where("knowledge_id IN ?", ids).
+		Group("knowledge_id").
+		Scan(&attemptRows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range attemptRows {
+		if state, ok := states[row.KnowledgeID]; ok {
+			state.latestAttempt = row.Attempt
+		}
+	}
+
+	// A result only counts for the current parse generation, exactly as the
+	// former `w.source_attempt >= MAX(attempt)` join arm required.
+	var results []types.WikiIngestResult
+	if err := control.
+		Where("tenant_id = ? AND knowledge_base_id = ? AND knowledge_id IN ?", tenantID, kbID, ids).
+		Find(&results).Error; err != nil {
+		return nil, err
+	}
+	for i := range results {
+		result := results[i]
+		state, ok := states[result.KnowledgeID]
+		if !ok || result.SourceAttempt < state.latestAttempt {
+			continue
+		}
+		state.result = &result
+	}
+
+	var letters []types.TaskDeadLetter
+	if err := control.
+		Where("tenant_id = ? AND scope_id = ? AND scope = ? AND task_type = ? AND related_id IN ?"+
+			" AND "+wikiRecoveryJSON(control, "op")+" = 'ingest'",
+			tenantID, kbID, types.TaskScopeKnowledgeBase, types.TypeWikiIngest, ids).
+		Order("id DESC").
+		Find(&letters).Error; err != nil {
+		return nil, err
+	}
+	for i := range letters {
+		letter := letters[i]
+		state, ok := states[letter.RelatedID]
+		if !ok || state.deadLetter != nil {
+			continue
+		}
+		// With a result row the archive entry must be the one it points at;
+		// without one only entries of the current generation qualify.
+		if state.result != nil {
+			if state.result.DeadLetterID == nil || *state.result.DeadLetterID != letter.ID {
+				continue
+			}
+		} else if wikiDeadLetterAttempt(letter.Payload) < state.latestAttempt {
+			continue
+		}
+		state.deadLetter = &letter
+	}
+
+	var spans []struct {
+		ID          int64  `gorm:"column:id"`
+		KnowledgeID string `gorm:"column:knowledge_id"`
+		Attempt     int    `gorm:"column:attempt"`
+		Status      string `gorm:"column:status"`
+	}
+	if err := control.Model(&types.KnowledgeProcessingSpan{}).
+		Select("id, knowledge_id, attempt, status").
+		Where("knowledge_id IN ? AND name = ?", ids, "postprocess.wiki").
+		Order("id DESC").
+		Scan(&spans).Error; err != nil {
+		return nil, err
+	}
+	for _, span := range spans {
+		state, ok := states[span.KnowledgeID]
+		if !ok || state.span != nil || span.Attempt != state.latestAttempt {
+			continue
+		}
+		state.span = &wikiRecoverySpanRow{ID: span.ID, Status: span.Status}
+	}
+
+	var pendingIDs []string
+	if err := control.Model(&types.TaskPendingOp{}).
+		Where("tenant_id = ? AND scope_id = ? AND scope = ? AND task_type = ?"+
+			" AND dedup_key IN ? AND op = 'ingest'",
+			tenantID, kbID, types.TaskScopeKnowledgeBase, types.TypeWikiIngest, ids).
+		Pluck("dedup_key", &pendingIDs).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range pendingIDs {
+		if state, ok := states[id]; ok {
+			state.pending = true
+		}
+	}
+
+	opIDs := make([]int64, 0, len(results))
+	for _, result := range results {
+		if state, ok := states[result.KnowledgeID]; ok && state.result != nil {
+			opIDs = append(opIDs, result.PendingOpID)
+		}
+	}
+	if len(opIDs) > 0 {
+		var progress []struct {
+			PendingOpID int64 `gorm:"column:pending_op_id"`
+			Retries     int   `gorm:"column:retries"`
+			Done        int   `gorm:"column:done"`
+			Total       int   `gorm:"column:total"`
+		}
+		if err := control.Model(&types.WikiIngestPageProgress{}).
+			Select(`pending_op_id,
+				COALESCE(SUM(CASE WHEN attempts > 1 THEN attempts - 1 ELSE 0 END), 0) AS retries,
+				COALESCE(SUM(CASE WHEN effects_done THEN 1 ELSE 0 END), 0) AS done,
+				COUNT(*) AS total`).
+			Where("pending_op_id IN ?", opIDs).
+			Group("pending_op_id").
+			Scan(&progress).Error; err != nil {
+			return nil, err
+		}
+		byOp := make(map[int64]struct{ retries, done, total int }, len(progress))
+		for _, row := range progress {
+			byOp[row.PendingOpID] = struct{ retries, done, total int }{row.Retries, row.Done, row.Total}
+		}
+		for _, result := range results {
+			state, ok := states[result.KnowledgeID]
+			if !ok || state.result == nil {
+				continue
+			}
+			aggregate := byOp[result.PendingOpID]
+			state.pageRetries = aggregate.retries
+			state.pagesDone = aggregate.done
+			state.pagesTotal = aggregate.total
+		}
+	}
+	return states, nil
+}
+
+// queuedWikiOps reports which documents already have ANY durable Wiki op queued
+// for their dedup key. The restore path refuses those: a queued retract must not
+// be raced by a restored ingest.
+func queuedWikiOps(control *gorm.DB, tenantID uint64, kbID string, ids []string) (map[string]bool, error) {
+	queued := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return queued, nil
+	}
+	var keys []string
+	if err := control.Model(&types.TaskPendingOp{}).
+		Where("tenant_id = ? AND task_type = ? AND scope = ? AND scope_id = ? AND dedup_key IN ?",
+			tenantID, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, kbID, ids).
+		Pluck("dedup_key", &keys).Error; err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		queued[key] = true
+	}
+	return queued, nil
+}
+
+// wikiDeadLetterAttempt mirrors the former
+// `COALESCE(CAST(json_extract(payload,'$.attempt') AS INTEGER), 0)` predicate.
+func wikiDeadLetterAttempt(payload []byte) int {
+	var decoded struct {
+		Attempt int `json:"attempt"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		return 0
+	}
+	return decoded.Attempt
+}
+
+// wikiStatusOf reproduces the former CASE expression over the joined arms.
+func (s *wikiRecoveryState) wikiStatusOf() string {
+	status, attempts := "", 0
+	if s.result != nil {
+		status, attempts = s.result.Status, s.result.Attempts
+	}
+	spanStatus := ""
+	if s.span != nil {
+		spanStatus = s.span.Status
+	}
+	if s.pending {
+		// `w.status IS NULL` means no ingest-result row for this generation.
+		noResult := s.result == nil
+		if status == "running" ||
+			((noResult || (status == "pending" && attempts == 0)) && spanStatus == "running") {
+			return "running"
+		}
+		return "pending"
+	}
+	if s.result != nil {
+		switch status {
+		case "completed", "partial", "failed", "skipped":
+			return status
+		}
+	}
+	if s.deadLetter != nil {
+		return "failed"
+	}
+	switch spanStatus {
+	case "done":
+		return "completed"
+	case "running":
+		return "running"
+	case "skipped":
+		return "skipped"
+	}
+	return "not_started"
+}
+
+// failed reports the former `d.id IS NOT NULL AND NOT pending` predicate.
+func (s *wikiRecoveryState) failed() bool {
+	return s.deadLetter != nil && !s.pending
+}
+
+// document projects the former SELECT list for one document.
+func (s *wikiRecoveryState) document(knowledgeID, title, parseStatus string) *types.WikiDocument {
+	doc := &types.WikiDocument{
+		KnowledgeID: knowledgeID,
+		Title:       title,
+		ParseStatus: parseStatus,
+		WikiStatus:  s.wikiStatusOf(),
+		LastError:   "",
+	}
+	if s.result != nil {
+		doc.LastError = s.result.LastError
+		doc.ModelCalls = s.result.ModelCalls
+		doc.ReportedCalls = s.result.ReportedCalls
+		doc.Tokens = s.result.Tokens
+		updatedAt := s.result.UpdatedAt
+		doc.WikiUpdatedAt = &updatedAt
+		doc.FailCount = s.result.Attempts
+		if s.result.Status == "running" || s.result.Status == "pending" {
+			doc.PageRetries = s.pageRetries
+			doc.PagesDone = s.pagesDone
+			doc.PagesTotal = s.pagesTotal
+			return doc
+		}
+		doc.PageRetries = s.result.PageRetries
+		doc.PagesDone = s.result.PagesDone
+		doc.PagesTotal = s.result.PagesTotal
+		return doc
+	}
+	if s.deadLetter != nil {
+		doc.LastError = previousWikiFailure
+		doc.FailCount = s.deadLetter.FailCount
+	}
+	return doc
+}
+
+// wikiRecoveryDocumentRow is the knowledge-plane projection of one document.
+type wikiRecoveryDocumentRow struct {
+	ID          string    `gorm:"column:id"`
+	Title       string    `gorm:"column:title"`
+	ParseStatus string    `gorm:"column:parse_status"`
+	CreatedAt   time.Time `gorm:"column:created_at"`
+}
 
 func (r *wikiRecoveryRepository) ListDocuments(
 	ctx context.Context, tenantID uint64, kbID, status string, page, pageSize int,
 ) (*types.WikiDocumentList, error) {
 	result := &types.WikiDocumentList{Documents: []*types.WikiDocument{}}
-	query := func() *gorm.DB { return wikiDocumentQuery(r.db.WithContext(ctx), tenantID, kbID) }
-	if err := query().Where("d.id IS NOT NULL AND NOT " + wikiDocumentPending).
-		Count(&result.FailedTotal).Error; err != nil {
+	data, err := dbForTenant(ctx, r.router, r.db, tenantID)
+	if err != nil {
 		return nil, err
 	}
-	filtered := func() *gorm.DB {
-		q := query()
-		if status != "" {
-			q = q.Where("("+wikiDocumentStatus+") = ?", status)
+	var rows []wikiRecoveryDocumentRow
+	if err := data.WithContext(ctx).Model(&types.Knowledge{}).
+		Select("id, title, parse_status, created_at").
+		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, kbID).
+		Order("created_at DESC, id ASC").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	states, err := loadWikiRecoveryStates(r.db.WithContext(ctx), tenantID, kbID, ids)
+	if err != nil {
+		return nil, err
+	}
+	// The status filter and both totals depend on control-plane rows, so
+	// pagination happens after the two sides are combined.
+	matched := make([]*types.WikiDocument, 0, len(rows))
+	for _, row := range rows {
+		state := states[row.ID]
+		if state == nil {
+			state = &wikiRecoveryState{}
 		}
-		return q
+		if state.failed() {
+			result.FailedTotal++
+		}
+		doc := state.document(row.ID, row.Title, row.ParseStatus)
+		if status != "" && doc.WikiStatus != status {
+			continue
+		}
+		matched = append(matched, doc)
 	}
-	if err := filtered().Count(&result.Total).Error; err != nil {
-		return nil, err
+	result.Total = int64(len(matched))
+	offset := (page - 1) * pageSize
+	if offset < 0 {
+		offset = 0
 	}
-	err := filtered().Select(`k.id AS knowledge_id, k.title, k.parse_status,
-		` + wikiDocumentStatus + ` AS wiki_status,
-		CASE WHEN w.knowledge_id IS NOT NULL THEN w.last_error
-        WHEN d.id IS NOT NULL THEN 'Previous Wiki build failed. Check the model settings and server logs'
-        ELSE '' END AS last_error,
-        COALESCE(w.attempts,d.fail_count,0) AS fail_count, w.updated_at AS wiki_updated_at,
-        COALESCE(w.model_calls,0) AS model_calls, COALESCE(w.reported_calls,0) AS reported_calls,
-        COALESCE(w.tokens,0) AS tokens,
-        CASE WHEN w.status IN ('running','pending') THEN COALESCE((SELECT SUM(p.attempts-1)
- FROM wiki_ingest_page_progress p
-            WHERE p.pending_op_id=w.pending_op_id AND p.attempts>1),0)
- ELSE COALESCE(w.page_retries,0) END AS page_retries,
-        CASE WHEN w.status IN ('running','pending') THEN (SELECT COUNT(*) FROM wiki_ingest_page_progress p
-            WHERE p.pending_op_id=w.pending_op_id AND p.effects_done) ELSE COALESCE(w.pages_done,0) END AS pages_done,
-        CASE WHEN w.status IN ('running','pending') THEN (SELECT COUNT(*) FROM wiki_ingest_page_progress p
-            WHERE p.pending_op_id=w.pending_op_id) ELSE COALESCE(w.pages_total,0) END AS pages_total`).
-		Order("k.created_at DESC, k.id ASC").Offset((page - 1) * pageSize).Limit(pageSize).
-		Scan(&result.Documents).Error
-	return result, err
+	if offset >= len(matched) {
+		return result, nil
+	}
+	end := offset + pageSize
+	if end > len(matched) {
+		end = len(matched)
+	}
+	result.Documents = matched[offset:end]
+	return result, nil
+}
+
+// wikiRetryPlan is one document's restore decision, resolved on the control
+// plane before any row is written.
+type wikiRetryPlan struct {
+	id         string
+	deadLetter *types.TaskDeadLetter
+	attempt    int
+}
+
+// previousParseStatus remembers the status a document had before its
+// finalizing counter was seeded, so a failed handoff can be undone. attempt is
+// the archived operation's attempt: neither the seed nor its compensation may
+// touch a row a newer attempt has stamped since.
+type previousParseStatus struct {
+	id      string
+	status  string
+	attempt int
 }
 
 func (r *wikiRecoveryRepository) RetryDocuments(
@@ -123,139 +429,285 @@ func (r *wikiRecoveryRepository) RetryDocuments(
 	// Consistent lock order also covers overlapping batch requests on Postgres.
 	ids := append([]string(nil), knowledgeIDs...)
 	sort.Strings(ids)
+	unique := make([]string, 0, len(ids))
+	for i, id := range ids {
+		if i > 0 && id == ids[i-1] {
+			continue
+		}
+		unique = append(unique, id)
+	}
+
+	var plans []wikiRetryPlan
+	var seeded []previousParseStatus
+	var lost []string
+	// fenced collects the documents whose row a newer attempt owns: they are
+	// neither seeded nor enqueued, exactly as if the restore had never been
+	// requested for them.
+	fenced := make(map[string]bool)
+	dataCommitted := false
 	requeued := 0
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// A write acquires the KB lock on both SQLite and Postgres and serializes
-		// retries with deletion and other retry requests before reading state.
-		locked := tx.Model(&types.KnowledgeBase{}).
-			Where("tenant_id = ? AND id = ?", tenantID, kbID).
-			UpdateColumn("updated_at", gorm.Expr("updated_at"))
-		if locked.Error != nil {
-			return locked.Error
-		}
-		if locked.RowsAffected == 0 {
-			return errors.New("wiki knowledge base is unavailable")
-		}
-		active, err := tenantActiveWithinTx(tx, tenantID)
-		if err != nil {
-			return err
-		}
-		if !active {
-			return errors.New("wiki workspace is unavailable")
-		}
-		for i, id := range ids {
-			if i > 0 && id == ids[i-1] {
-				continue
+
+	err := runPlaneSteps(ctx, r.router, r.db, tenantID,
+		controlStep(func(control *gorm.DB) error {
+			// A write acquires the KB lock on both SQLite and Postgres and
+			// serializes retries with deletion and other retry requests before
+			// reading state.
+			locked := control.Model(&types.KnowledgeBase{}).
+				Where("tenant_id = ? AND id = ?", tenantID, kbID).
+				UpdateColumn("updated_at", gorm.Expr("updated_at"))
+			if locked.Error != nil {
+				return locked.Error
 			}
-			added, err := retryWikiDocument(tx, tenantID, kbID, id)
+			if locked.RowsAffected == 0 {
+				return errors.New("wiki knowledge base is unavailable")
+			}
+			active, err := tenantActiveWithinTx(control, tenantID)
 			if err != nil {
-				return fmt.Errorf("retry Wiki for %s: %w", id, err)
+				return err
 			}
-			if added {
+			if !active {
+				return errors.New("wiki workspace is unavailable")
+			}
+			states, err := loadWikiRecoveryStates(control, tenantID, kbID, unique)
+			if err != nil {
+				return err
+			}
+			// The restore path refuses a document that already has ANY queued
+			// op for its dedup key, not just an ingest one — a queued retract
+			// must not be raced by a restored ingest.
+			queued, err := queuedWikiOps(control, tenantID, kbID, unique)
+			if err != nil {
+				return err
+			}
+			for _, id := range unique {
+				state := states[id]
+				if state == nil || queued[id] || state.deadLetter == nil {
+					continue
+				}
+				var op struct {
+					Op          string `json:"op"`
+					KnowledgeID string `json:"knowledge_id"`
+					Attempt     int    `json:"attempt"`
+				}
+				if err := json.Unmarshal(state.deadLetter.Payload, &op); err != nil {
+					return err
+				}
+				if op.Op != "ingest" || op.KnowledgeID != id {
+					return errors.New("invalid archived Wiki operation")
+				}
+				plans = append(plans, wikiRetryPlan{id: id, deadLetter: state.deadLetter, attempt: op.Attempt})
+			}
+			return nil
+		}),
+		dataStep(func(data *gorm.DB) error {
+			// Lock the source row before checking its parse state and current
+			// attempt. Every requested document is validated, including the ones
+			// the control plane already decided to skip.
+			for _, id := range unique {
+				locked := data.Model(&types.Knowledge{}).
+					Where("tenant_id = ? AND knowledge_base_id = ? AND id = ?", tenantID, kbID, id).
+					UpdateColumn("updated_at", gorm.Expr("updated_at"))
+				if locked.Error != nil {
+					return locked.Error
+				}
+				if locked.RowsAffected == 0 {
+					return ErrKnowledgeNotFound
+				}
+				var kn types.Knowledge
+				if err := data.Where("tenant_id = ? AND id = ?", tenantID, id).Take(&kn).Error; err != nil {
+					return err
+				}
+				if kn.ParseStatus != types.ParseStatusCompleted &&
+					kn.ParseStatus != types.ParseStatusFinalizing {
+					return fmt.Errorf("%w: source ingestion must finish before retrying Wiki",
+						ErrWikiRecoveryNotReady)
+				}
+			}
+			for _, plan := range plans {
+				// The archived attempt must still own the row: a reparse that
+				// started after the dead letter was written owns the counter
+				// this seed would increment.
+				if err := fenceParseAttempt(data, plan.id, plan.attempt); err != nil {
+					if errors.Is(err, errSkipParseOwner) {
+						fenced[plan.id] = true
+						continue
+					}
+					return err
+				}
+				if err := assertWikiSourceReady(data, tenantID, kbID, plan.id); err != nil {
+					return err
+				}
+				var before string
+				if err := data.Model(&types.Knowledge{}).Select("parse_status").
+					Where("id = ? AND tenant_id = ?", plan.id, tenantID).
+					Scan(&before).Error; err != nil {
+					return err
+				}
+				seed := data.Model(&types.Knowledge{}).
+					Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?", plan.id, tenantID, kbID)
+				if plan.attempt > 0 {
+					seed = seed.Where("parse_attempt <= ?", plan.attempt)
+				}
+				res := seed.Updates(map[string]interface{}{
+					"parse_status":           types.ParseStatusFinalizing,
+					"pending_subtasks_count": gorm.Expr("pending_subtasks_count + 1"),
+				})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 0 {
+					// The row no longer matches the attempt this restore was
+					// planned for; leave it to its current owner instead of
+					// failing the whole batch.
+					fenced[plan.id] = true
+					continue
+				}
+				seeded = append(seeded, previousParseStatus{
+					id: plan.id, status: before, attempt: plan.attempt,
+				})
+			}
+			dataCommitted = true
+			return nil
+		}),
+		controlStep(func(control *gorm.DB) error {
+			// A dedicated tenant committed the knowledge-plane seed in an
+			// earlier transaction, so the queue state is re-read here: an
+			// overlapping request may have restored the same document in
+			// between. Those plans lose and their seed is undone below.
+			queued, err := queuedWikiOps(control, tenantID, kbID, unique)
+			if err != nil {
+				return err
+			}
+			for _, plan := range plans {
+				if fenced[plan.id] {
+					// No seed was written, so there is nothing to hand off.
+					continue
+				}
+				if queued[plan.id] {
+					lost = append(lost, plan.id)
+					continue
+				}
+				// The stored payload retains its language and attempt. Existing
+				// pages are reconciled by the ordinary ingest worker; source
+				// chunks are reused.
+				row := &types.TaskPendingOp{
+					TenantID: tenantID, TaskType: types.TypeWikiIngest, Scope: types.TaskScopeKnowledgeBase,
+					ScopeID: kbID, Op: "ingest", DedupKey: plan.id, Payload: plan.deadLetter.Payload,
+				}
+				if err := control.Create(row).Error; err != nil {
+					return err
+				}
+				if err := resumeWikiCheckpoint(control, row, plan.deadLetter.ID, plan.attempt); err != nil {
+					return err
+				}
+				// Consume all historical failures of this document up to this
+				// snapshot, atomically with enqueue. Repeated requests cannot
+				// restore them twice.
+				if err := control.Where("tenant_id = ? AND task_type = ? AND scope = ? AND scope_id = ? "+
+					"AND related_id = ? AND id <= ? AND "+wikiRecoveryJSON(control, "op")+" = 'ingest'",
+					tenantID, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, kbID, plan.id,
+					plan.deadLetter.ID,
+				).Delete(&types.TaskDeadLetter{}).Error; err != nil {
+					return err
+				}
 				requeued++
 			}
-		}
-		return nil
-	})
+			return nil
+		}),
+	)
 	if err != nil {
+		// A dedicated tenant commits the knowledge-plane seed before the queue
+		// rows exist, so a failed handoff has to be undone by hand. A shared
+		// tenant ran every step in one transaction and already rolled back.
+		if dataCommitted {
+			r.revertWikiRetrySeed(ctx, tenantID, kbID, seeded)
+		}
 		return 0, err
+	}
+	if dataCommitted && len(lost) > 0 {
+		r.revertWikiRetrySeed(ctx, tenantID, kbID, seededFor(seeded, lost))
 	}
 	return requeued, nil
 }
 
-func retryWikiDocument(tx *gorm.DB, tenantID uint64, kbID, id string) (bool, error) {
-	// Lock the source row before checking its parse state and current attempt.
-	locked := tx.Model(&types.Knowledge{}).
-		Where("tenant_id = ? AND knowledge_base_id = ? AND id = ?", tenantID, kbID, id).
-		UpdateColumn("updated_at", gorm.Expr("updated_at"))
-	if locked.Error != nil {
-		return false, locked.Error
+// seededFor narrows a seed list to the documents whose queue row was never
+// written.
+func seededFor(seeded []previousParseStatus, ids []string) []previousParseStatus {
+	lost := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		lost[id] = true
 	}
-	if locked.RowsAffected == 0 {
-		return false, ErrKnowledgeNotFound
+	filtered := make([]previousParseStatus, 0, len(ids))
+	for _, seed := range seeded {
+		if lost[seed.id] {
+			filtered = append(filtered, seed)
+		}
 	}
-	var kn types.Knowledge
-	if err := tx.Where("tenant_id = ? AND id = ?", tenantID, id).Take(&kn).Error; err != nil {
-		return false, err
-	}
-	if kn.ParseStatus != types.ParseStatusCompleted && kn.ParseStatus != types.ParseStatusFinalizing {
-		return false, fmt.Errorf("%w: source ingestion must finish before retrying Wiki", ErrWikiRecoveryNotReady)
-	}
-	var pending int64
-	if err := tx.Model(&types.TaskPendingOp{}).Where(
-		"tenant_id = ? AND task_type = ? AND scope = ? AND scope_id = ? AND dedup_key = ?",
-		tenantID, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, kbID, id,
-	).Count(&pending).Error; err != nil {
-		return false, err
-	}
-	if pending > 0 {
-		return false, nil
-	}
-	var dl types.TaskDeadLetter
-	err := wikiDocumentQuery(tx, tenantID, kbID).Where("k.id = ? AND d.id IS NOT NULL", id).
-		Select("d.*").Take(&dl).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var op struct {
-		Op          string `json:"op"`
-		KnowledgeID string `json:"knowledge_id"`
-		Attempt     int    `json:"attempt"`
-	}
-	if err := json.Unmarshal(dl.Payload, &op); err != nil {
-		return false, err
-	}
-	if op.Op != "ingest" || op.KnowledgeID != id {
-		return false, errors.New("invalid archived Wiki operation")
-	}
+	return filtered
+}
+
+// assertWikiSourceReady keeps the source-chunk guards that used to run inside
+// the restore transaction.
+func assertWikiSourceReady(data *gorm.DB, tenantID uint64, kbID, id string) error {
 	var chunks int64
-	if err := tx.Model(&types.Chunk{}).Where(
+	if err := data.Model(&types.Chunk{}).Where(
 		"tenant_id = ? AND knowledge_base_id = ? AND knowledge_id = ? AND chunk_type IN ? AND content <> ''",
 		tenantID, kbID, id, []types.ChunkType{types.ChunkTypeText, types.ChunkTypeImageOCR},
 	).Count(&chunks).Error; err != nil {
-		return false, err
+		return err
 	}
 	if chunks == 0 {
-		return false, fmt.Errorf("%w: source text chunks are missing; rebuild the document first",
+		return fmt.Errorf("%w: source text chunks are missing; rebuild the document first",
 			ErrWikiRecoveryNotReady)
 	}
 	var unfinished int64
-	if err := tx.Model(&types.Chunk{}).Where(
+	if err := data.Model(&types.Chunk{}).Where(
 		"tenant_id = ? AND knowledge_id = ? AND index_status <> 'ready'", tenantID, id,
 	).Count(&unfinished).Error; err != nil {
-		return false, err
+		return err
 	}
 	if unfinished > 0 {
-		return false, fmt.Errorf("%w: source chunk indexes must finish before retrying Wiki", ErrWikiRecoveryNotReady)
+		return fmt.Errorf("%w: source chunk indexes must finish before retrying Wiki",
+			ErrWikiRecoveryNotReady)
 	}
-	// The stored payload retains its language and attempt. Existing pages are
-	// reconciled by the ordinary ingest worker; source chunks are reused.
-	row := &types.TaskPendingOp{
-		TenantID: tenantID, TaskType: types.TypeWikiIngest, Scope: types.TaskScopeKnowledgeBase,
-		ScopeID: kbID, Op: "ingest", DedupKey: id, Payload: dl.Payload,
+	return nil
+}
+
+// revertWikiRetrySeed undoes committed finalizing seeds whose queue rows were
+// never written. The guard keeps it from touching a row another worker has
+// since re-seeded or already settled.
+//
+// A shared tenant ran every step inside one transaction, so a rollback already
+// undid the seed and this must not run: the row may legitimately sit in
+// finalizing with a non-zero counter for an unrelated reason.
+func (r *wikiRecoveryRepository) revertWikiRetrySeed(
+	ctx context.Context, tenantID uint64, kbID string, seeded []previousParseStatus,
+) {
+	if len(seeded) == 0 {
+		return
 	}
-	if err := tx.Create(row).Error; err != nil {
-		return false, err
+	dedicated, err := dedicatedPlane(ctx, r.router, tenantID)
+	if err != nil || !dedicated {
+		return
 	}
-	if err := resumeWikiCheckpoint(tx, row, dl.ID, op.Attempt); err != nil {
-		return false, err
+	data, err := dbForTenant(ctx, r.router, r.db, tenantID)
+	if err != nil {
+		return
 	}
-	if err := tx.Model(&kn).Updates(map[string]interface{}{
-		"parse_status":           types.ParseStatusFinalizing,
-		"pending_subtasks_count": gorm.Expr("pending_subtasks_count + 1"),
-	}).Error; err != nil {
-		return false, err
+	for _, seed := range seeded {
+		query := data.WithContext(ctx).Model(&types.Knowledge{}).
+			Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?"+
+				" AND parse_status = ? AND pending_subtasks_count > 0",
+				seed.id, tenantID, kbID, types.ParseStatusFinalizing)
+		if seed.attempt > 0 {
+			// A newer attempt stamped since the seed owns the row even when it
+			// re-seeded the same counter.
+			query = query.Where("parse_attempt <= ?", seed.attempt)
+		}
+		_ = query.Updates(map[string]interface{}{
+			"parse_status":           seed.status,
+			"pending_subtasks_count": gorm.Expr("pending_subtasks_count - 1"),
+			"updated_at":             time.Now().UTC(),
+		}).Error
 	}
-	// Consume all historical failures of this document up to this snapshot,
-	// atomically with enqueue. Repeated requests cannot restore them twice.
-	if err := tx.Where("tenant_id = ? AND task_type = ? AND scope = ? AND scope_id = ? "+
-		"AND related_id = ? AND id <= ? AND "+wikiRecoveryJSON(tx, "op")+" = 'ingest'",
-		tenantID, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, kbID, id, dl.ID,
-	).Delete(&types.TaskDeadLetter{}).Error; err != nil {
-		return false, err
-	}
-	return true, nil
 }

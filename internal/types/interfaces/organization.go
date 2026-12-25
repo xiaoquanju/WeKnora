@@ -163,6 +163,9 @@ type KBShareRepository interface {
 
 	// Query for tenant's accessible shared knowledge bases
 	ListSharedKBsForTenant(ctx context.Context, tenantID uint64) ([]*types.KnowledgeBaseShare, error)
+	// HasSharedKBFromTenant reports whether any live KB of sourceTenantID is
+	// shared into an organization memberTenantID belongs to.
+	HasSharedKBFromTenant(ctx context.Context, memberTenantID, sourceTenantID uint64) (bool, error)
 
 	// Count shares
 	CountSharesByKnowledgeBaseID(ctx context.Context, kbID string) (int64, error)

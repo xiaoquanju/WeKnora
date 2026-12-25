@@ -25,6 +25,13 @@ type UserPreferences struct {
 	// BrowserSearchInstructions customizes browser search for this user. Nil/empty uses the platform default.
 	BrowserSearchInstructions *string `json:"browser_search_instructions,omitempty"`
 
+	// DefaultKnowledgeDataPlaneMode is the mode used when this user creates a
+	// workspace without an explicit knowledge_data_plane_mode. It survives
+	// deleting the workspace created at registration, so the registration
+	// choice remains the account's default for later workspaces. Nil/empty
+	// falls back to the platform default (shared).
+	DefaultKnowledgeDataPlaneMode *KnowledgeDataPlaneMode `json:"default_knowledge_data_plane_mode,omitempty"`
+
 	// LastActiveTenantID remembers the last workspace the user actively
 	// switched into, so a fresh login (new device, cleared browser, new
 	// refresh token) lands them back in that workspace instead of always
@@ -218,6 +225,12 @@ type RegisterRequest struct {
 	Username string `json:"username" binding:"required,min=2,max=50"`
 	Email    string `json:"email"    binding:"required,email"`
 	Password string `json:"password" binding:"required,min=6"`
+	// KnowledgeDataPlaneMode lets a self-service registrant choose whether the
+	// workspace created for their account stores knowledge data in the shared
+	// control-plane database ("shared", default) or in a dedicated PostgreSQL
+	// instance configured later ("dedicated"). Ignored when registration does
+	// not create a personal workspace.
+	KnowledgeDataPlaneMode KnowledgeDataPlaneMode `json:"knowledge_data_plane_mode,omitempty"`
 
 	// TenantProvisioning is server-controlled registration context. It is
 	// deliberately excluded from JSON so a public caller cannot choose its

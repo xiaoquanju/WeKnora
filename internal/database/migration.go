@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -92,6 +93,24 @@ func RunMigrations(dsn string) error {
 	return RunMigrationsWithOptions(dsn, MigrationOptions{AutoRecoverDirty: false})
 }
 
+// RunDataPlaneMigrations applies only the knowledge-plane and retriever groups
+// to a dedicated tenant PostgreSQL. Control-plane tables are never created on
+// a data plane, and the global startup migration state is left untouched so
+// the system info endpoint keeps reporting the control-plane version.
+//
+// A dirty data plane is NOT auto-recovered: forcing the version back and
+// retrying re-runs a migration that already applied part of its changes, and
+// this database holds one tenant's real knowledge rows. The run fails with the
+// dirty version instead, leaving the decision to an operator.
+func RunDataPlaneMigrations(dsn string) error {
+	return RunMigrationsWithOptions(dsn, MigrationOptions{
+		Source:            migrations.DataPlaneFS,
+		SourceSubdir:      "dataplane",
+		AutoRecoverDirty:  false,
+		SkipStateTracking: true,
+	})
+}
+
 // MigrationOptions configures migration behavior
 type MigrationOptions struct {
 	// AutoRecoverDirty when true, automatically attempts to recover from dirty state
@@ -107,6 +126,35 @@ type MigrationOptions struct {
 	// MigrationsDir overrides the embedded migration SQL files with a local
 	// filesystem directory (used by tests exercising partial upgrade paths).
 	MigrationsDir string
+
+	// Source and SourceSubdir select an embedded migration group. They are used
+	// by dedicated knowledge data planes, which only need the knowledge-plane
+	// and retriever migrations and must not create control-plane tables.
+	Source       fs.FS
+	SourceSubdir string
+
+	// SkipStateTracking suppresses writes to the process-wide migration state
+	// cache. Secondary databases (e.g. a tenant data plane) must set this so a
+	// probe or provisioning run cannot overwrite the control-plane version
+	// surfaced by the system info endpoint.
+	SkipStateTracking bool
+}
+
+// migrationStateTracker keeps secondary migration runs from clobbering the
+// global startup migration state.
+type migrationStateTracker struct{ enabled bool }
+
+func (s migrationStateTracker) set(version uint, dirty bool, errMsg string, versionKnown bool) {
+	if s.enabled {
+		setMigrationState(version, dirty, errMsg, versionKnown)
+	}
+}
+
+func (s migrationStateTracker) captureFailure(m *migrate.Migrate, err error) error {
+	if s.enabled {
+		return captureMigrationFailure(m, err)
+	}
+	return err
 }
 
 // ownedMigrateDriver wraps a golang-migrate database.Driver so Close() releases
@@ -269,11 +317,15 @@ func openMigrateInstance(dsn string, opts MigrationOptions) (*migrate.Migrate, *
 		return m, sqliteSQLDB, nil
 	}
 
-	fsys := migrations.VersionedFS
+	fsys := fs.FS(migrations.VersionedFS)
 	subdir := "versioned"
 	if isSQLite {
 		fsys = migrations.SQLiteFS
 		subdir = "sqlite"
+	}
+	if opts.Source != nil {
+		fsys = opts.Source
+		subdir = opts.SourceSubdir
 	}
 	srcDriver, err := iofs.New(fsys, subdir)
 	if err != nil {
@@ -292,13 +344,14 @@ func openMigrateInstance(dsn string, opts MigrationOptions) (*migrate.Migrate, *
 // RunMigrationsWithOptions executes all pending database migrations with custom options
 func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 	ctx := context.Background()
+	state := migrationStateTracker{enabled: !opts.SkipStateTracking}
 
 	logger.Infof(ctx, "Starting database migration...")
 
 	m, sqliteSQLDB, err := openMigrateInstance(dsn, opts)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to initialize migration: %v", err)
-		setMigrationState(0, false, err.Error(), false)
+		state.set(0, false, err.Error(), false)
 		return err
 	}
 	defer m.Close()
@@ -307,7 +360,7 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 	oldVersion, oldDirty, versionErr := m.Version()
 	if versionErr != nil && versionErr != migrate.ErrNilVersion {
 		logger.Errorf(ctx, "Failed to get migration version: %v", versionErr)
-		return captureMigrationFailure(m, fmt.Errorf("failed to get migration version: %w", versionErr))
+		return state.captureFailure(m, fmt.Errorf("failed to get migration version: %w", versionErr))
 	}
 
 	if versionErr == migrate.ErrNilVersion {
@@ -322,7 +375,7 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 		if opts.AutoRecoverDirty {
 			logger.Infof(ctx, "AutoRecoverDirty is enabled, attempting recovery...")
 			if err := recoverFromDirtyState(ctx, m, oldVersion); err != nil {
-				return captureMigrationFailure(m, err)
+				return state.captureFailure(m, err)
 			}
 			// Update oldVersion and versionErr after recovery (e.g. Force(-1) resets to ErrNilVersion).
 			oldVersion, _, versionErr = m.Version()
@@ -332,7 +385,7 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 			if oldVersion == 0 || forceVersion < 0 {
 				forceVersion = 0
 			}
-			return captureMigrationFailure(m, fmt.Errorf(
+			return state.captureFailure(m, fmt.Errorf(
 				"database is in dirty state at version %d. This usually means a migration failed partway through. "+
 					"To fix this:\n"+
 					"1. Check if the migration partially applied changes and manually fix if needed\n"+
@@ -354,12 +407,12 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 	if sqliteSQLDB != nil && opts.MigrationsDir == "" && versionErr == nil && oldVersion < 23 {
 		skipV9, repairErr := repairLegacySQLiteV07Baseline(ctx, sqliteSQLDB, oldVersion)
 		if repairErr != nil {
-			return captureMigrationFailure(m, repairErr)
+			return state.captureFailure(m, repairErr)
 		}
 		if skipV9 {
 			if oldVersion < 8 {
 				if err := m.Migrate(8); err != nil && err != migrate.ErrNoChange {
-					return captureMigrationFailure(m, fmt.Errorf("failed to migrate legacy SQLite to v8: %w", err))
+					return state.captureFailure(m, fmt.Errorf("failed to migrate legacy SQLite to v8: %w", err))
 				}
 			}
 			if err := m.Force(9); err != nil {
@@ -383,13 +436,13 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 				logger.Infof(ctx, "Attempting to recover from dirty state...")
 				// Try to recover and retry
 				if recoverErr := recoverFromDirtyState(ctx, m, currentVersion); recoverErr != nil {
-					return captureMigrationFailure(m, recoverErr)
+					return state.captureFailure(m, recoverErr)
 				}
 				// Retry migration after recovery
 				logger.Infof(ctx, "Retrying migration after recovery...")
 				if retryErr := m.Up(); retryErr != nil && retryErr != migrate.ErrNoChange {
 					logger.Errorf(ctx, "Migration failed after recovery attempt: %v", retryErr)
-					return captureMigrationFailure(m, fmt.Errorf("migration failed after recovery attempt: %w", retryErr))
+					return state.captureFailure(m, fmt.Errorf("migration failed after recovery attempt: %w", retryErr))
 				}
 			} else {
 				// Calculate the version to force to (usually the previous version)
@@ -397,7 +450,7 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 				if currentVersion == 0 {
 					forceVersion = 0
 				}
-				return captureMigrationFailure(m, fmt.Errorf(
+				return state.captureFailure(m, fmt.Errorf(
 					"migration failed and database is now in dirty state at version %d. "+
 						"To fix this:\n"+
 						"1. Check if the migration partially applied changes and manually fix if needed\n"+
@@ -413,17 +466,17 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 				))
 			}
 		} else {
-			return captureMigrationFailure(m, fmt.Errorf("failed to run migrations: %w", err))
+			return state.captureFailure(m, fmt.Errorf("failed to run migrations: %w", err))
 		}
 	}
 
 	// Get current version after migration
 	version, dirty, err := m.Version()
 	if err != nil && err != migrate.ErrNilVersion {
-		return captureMigrationFailure(m, fmt.Errorf("failed to get migration version: %w", err))
+		return state.captureFailure(m, fmt.Errorf("failed to get migration version: %w", err))
 	}
 
-	setMigrationState(version, dirty, "", true)
+	state.set(version, dirty, "", true)
 
 	if oldVersion != version {
 		logger.Infof(ctx, "Database migrated from version %d to %d", oldVersion, version)
