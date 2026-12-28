@@ -270,12 +270,14 @@ var (
 	runDataPlaneMigrations     = database.RunDataPlaneMigrations
 	probeDataPlaneCapabilities = Capabilities
 	detectControlPlaneTables   = ControlPlaneTablesPresent
+	checkBM25Prerequisites     = BM25Prerequisites
 )
 
 // validateTarget runs the checks that must pass before any outbound work on a
-// caller-supplied connection: the SSRF policy on the dial address and the
-// refusal to adopt a database that already carries control-plane tables.
-// Nothing is persisted and no migration runs when either check fails.
+// caller-supplied connection: the SSRF policy on the dial address, the
+// refusal to adopt a database that already carries control-plane tables, and
+// the BM25 prerequisites migration 000002 needs to build the keyword index.
+// Nothing is persisted and no migration runs when any check fails.
 func validateTarget(ctx context.Context, cfg types.ConnectionConfig) error {
 	if err := ValidateConnectionAddr(cfg); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
@@ -287,6 +289,9 @@ func validateTarget(ctx context.Context, cfg types.ConnectionConfig) error {
 	if present {
 		return fmt.Errorf(
 			"%w: the target database already holds control-plane tables", ErrInvalidConfig)
+	}
+	if err := checkBM25Prerequisites(ctx, cfg); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	return nil
 }

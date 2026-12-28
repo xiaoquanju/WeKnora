@@ -40,8 +40,14 @@ type DataPlaneCapabilities struct {
 	RetrieverReady bool   `json:"retriever_ready,omitempty"`
 	ServerVersion  string `json:"server_version,omitempty"`
 	HasVector      bool   `json:"has_vector,omitempty"`
-	HasPGSearch    bool   `json:"has_pg_search,omitempty"`
-	SchemaVersion  uint   `json:"schema_version,omitempty"`
+	// HasPGSearch keeps its JSON name for frontend compatibility, but means
+	// "has any BM25 dialect" (pg_search or pg_textsearch).
+	HasPGSearch        bool   `json:"has_pg_search,omitempty"`
+	HasTextSearch      bool   `json:"has_text_search,omitempty"`
+	HasBM25Index       bool   `json:"has_bm25_index,omitempty"`
+	BM25Dialect        string `json:"bm25_dialect,omitempty"`
+	BM25DialectVersion string `json:"bm25_dialect_version,omitempty"`
+	SchemaVersion      uint   `json:"schema_version,omitempty"`
 }
 
 // Value implements driver.Valuer.

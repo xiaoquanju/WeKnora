@@ -7,7 +7,11 @@ BEGIN
         RETURN;
     END IF;
 
-    ALTER EXTENSION pg_search UPDATE;
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search') THEN
+        ALTER EXTENSION pg_search UPDATE;
+    ELSE
+        RAISE NOTICE 'Skipping pg_search update (extension not installed)';
+    END IF;
 END $$;
 
 DO $$

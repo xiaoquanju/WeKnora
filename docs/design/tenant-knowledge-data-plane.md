@@ -180,7 +180,7 @@
   - `versioned/000149`：PG 上删除 `wiki_ingest_results → knowledges` 外键（D3）；
   - `versioned/000150`、`sqlite/000063`：`knowledges.parse_attempt`（D12）。
 - `RunDataPlaneMigrations` 只应用数据面组，不写进程级迁移状态，**不自动恢复 dirty**（D16）。两条迁移链都用 golang-migrate 默认的 `schema_migrations` 表，因此**独立库绝不能指向一个已含控制面表的数据库**（D20）。`dataPlaneSchemaVersion = 4`。
-- `Capabilities` 在迁移之后探测：`retriever_ready = has_vector && has_pg_search && schema_version >= dataPlaneSchemaVersion && !dirty`（当前为 4）。
+- `Capabilities` 在迁移之后探测：`retriever_ready = has_vector && has_pg_search && schema_version >= dataPlaneSchemaVersion && !dirty`（当前为 4）。为兼容前端，`has_pg_search` 字段名保留、语义已改为"具备任一 BM25 方言"（`pg_search` 或 `pg_textsearch`）；方言与版本分别由 `bm25_dialect` / `bm25_dialect_version` 暴露，索引存在性由 `has_bm25_index` 暴露。详见 `pg-textsearch-multilingual.md` §4.5。
 - 静态等价性测试逐表比对两条链的列集合（D16）。
 - **演进规则**：给知识面表加列、加索引时，在 `migrations/dataplane/` **追加**新迁移（`000005_…`）并把 `dataPlaneSchemaVersion` 提到同一版本号；不要改 `000001` 快照——已部署的独立库不会重跑它。`TestDataPlaneSchemaVersionIsLastMigration` 断言常量等于迁移组的最后版本。
 

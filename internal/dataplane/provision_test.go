@@ -27,11 +27,15 @@ func allowTestTargets(t *testing.T) {
 	t.Helper()
 	secutils.SetSSRFWhitelistFromRaw("127.0.0.1,db")
 	t.Cleanup(secutils.ResetSSRFWhitelistForTest)
-	old := detectControlPlaneTables
-	t.Cleanup(func() { detectControlPlaneTables = old })
+	old, oldBM25 := detectControlPlaneTables, checkBM25Prerequisites
+	t.Cleanup(func() {
+		detectControlPlaneTables = old
+		checkBM25Prerequisites = oldBM25
+	})
 	detectControlPlaneTables = func(context.Context, types.ConnectionConfig) (bool, error) {
 		return false, nil
 	}
+	checkBM25Prerequisites = func(context.Context, types.ConnectionConfig) error { return nil }
 }
 
 func setupManagerTest(t *testing.T) (*Manager, *fakeCatalog, *gorm.DB) {
@@ -144,8 +148,50 @@ func TestCapabilitiesAfterDataPlaneMigrations(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, caps.HasVector)
 	require.True(t, caps.HasPGSearch)
+	require.Equal(t, "pg_search", caps.BM25Dialect)
+	require.True(t, caps.HasBM25Index, "migrations must create embeddings_search_idx")
 	require.Equal(t, dataPlaneSchemaVersion, caps.SchemaVersion)
 	require.True(t, caps.RetrieverReady, "extensions and schema version must agree with retriever readiness")
+}
+
+// TestCapabilitiesOnPGTextSearchDataPlane is the dedicated-plane (空间隔离存储)
+// counterpart of TestCapabilitiesAfterDataPlaneMigrations. Opt-in: set
+// WEKNORA_DATAPLANE_TEST_PGTEXTSEARCH_URL to an empty PG database that has the
+// pg_textsearch extension preloaded and public.weknora_bm25 already created
+// (the DBA prerequisites in the design's §7.1).
+func TestCapabilitiesOnPGTextSearchDataPlane(t *testing.T) {
+	dsn := os.Getenv("WEKNORA_DATAPLANE_TEST_PGTEXTSEARCH_URL")
+	if dsn == "" {
+		t.Skip("WEKNORA_DATAPLANE_TEST_PGTEXTSEARCH_URL is not set")
+	}
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+	cfg := types.ConnectionConfig{
+		Host:     u.Hostname(),
+		Username: u.User.Username(),
+		Database: strings.TrimPrefix(u.Path, "/"),
+		SSLMode:  u.Query().Get("sslmode"),
+	}
+	if password, ok := u.User.Password(); ok {
+		cfg.Password = password
+	}
+	if port := u.Port(); port != "" {
+		cfg.Port, err = strconv.Atoi(port)
+		require.NoError(t, err)
+	}
+	require.NoError(t, database.RunDataPlaneMigrations(dsn))
+
+	caps, err := Capabilities(context.Background(), cfg)
+	require.NoError(t, err)
+	require.True(t, caps.HasVector)
+	require.True(t, caps.HasTextSearch)
+	require.True(t, caps.HasPGSearch, "has_pg_search means any BM25 dialect, kept for the frontend")
+	require.Equal(t, "pg_textsearch", caps.BM25Dialect)
+	require.NotEmpty(t, caps.BM25DialectVersion)
+	require.True(t, caps.HasBM25Index)
+	require.Equal(t, dataPlaneSchemaVersion, caps.SchemaVersion)
+	require.True(t, caps.RetrieverReady,
+		"pg_textsearch data planes must be retriever-ready after migrations")
 }
 
 // retriever_ready requires version >= dataPlaneSchemaVersion. A new data-plane
@@ -371,6 +417,39 @@ func TestManagerBindRejectsControlPlaneRows(t *testing.T) {
 	require.Zero(t, count)
 }
 
+// The decision mirrors the branches of migrations/dataplane/000002.
+func TestBM25PrerequisitesCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		p       bm25Prerequisites
+		wantErr string
+	}{
+		{name: "pg_search available", p: bm25Prerequisites{PGSearchAvailable: true}},
+		{name: "pg_textsearch configured", p: bm25Prerequisites{TextSearchInstalled: true, TextSearchConfigured: true}},
+		{name: "index already exists", p: bm25Prerequisites{IndexExists: true}},
+		{
+			name:    "pg_textsearch without config",
+			p:       bm25Prerequisites{TextSearchInstalled: true},
+			wantErr: "public.weknora_bm25",
+		},
+		{
+			name:    "config without extension",
+			p:       bm25Prerequisites{TextSearchConfigured: true},
+			wantErr: "no BM25 extension",
+		},
+		{name: "nothing installed", wantErr: "no BM25 extension"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.p.check()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 // TestManagerBindRejectsUnsafeTargets pins the pre-flight checks on a
 // caller-supplied connection: an address the outbound SSRF policy blocks and a
 // target that already carries control-plane tables must both be refused before
@@ -408,6 +487,20 @@ func TestManagerBindRejectsUnsafeTargets(t *testing.T) {
 		Host: "db", Username: "u", Database: "d",
 	}, "owner")
 	require.ErrorIs(t, err, ErrInvalidConfig)
+
+	// A pg_textsearch plane without public.weknora_bm25 would migrate without
+	// a BM25 index and could never be re-migrated, so it is refused up front.
+	detectControlPlaneTables = func(context.Context, types.ConnectionConfig) (bool, error) {
+		return false, nil
+	}
+	checkBM25Prerequisites = func(context.Context, types.ConnectionConfig) error {
+		return bm25Prerequisites{TextSearchInstalled: true}.check()
+	}
+	err = m.Bind(ctx, 10000, types.ConnectionConfig{
+		Host: "db", Username: "u", Database: "d",
+	}, "owner")
+	require.ErrorIs(t, err, ErrInvalidConfig)
+	require.ErrorContains(t, err, "public.weknora_bm25")
 
 	var count int64
 	require.NoError(t, control.Model(&types.TenantDataStore{}).Count(&count).Error)

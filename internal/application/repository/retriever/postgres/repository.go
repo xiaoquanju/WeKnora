@@ -22,6 +22,7 @@ type pgRepository struct {
 	db                   *gorm.DB // Database connection
 	keywordScoreMu       sync.Mutex
 	keywordScoreFunction string
+	keywordDialect       keywordDialect
 
 	// autoIndex is whether ensureHNSWIndex may build indexes at all
 	// (AUTO_MIGRATE != false).
@@ -62,9 +63,16 @@ LIMIT 1`
 
 // resolveKeywordScoreFunction probes lazily so vector-only stores remain usable.
 // Cache successes per repository/database; transient failures can be retried.
+// The pg_search branch of probeKeywordDialect reuses probeScoreFunction while
+// holding the same mutex.
 func (g *pgRepository) resolveKeywordScoreFunction(ctx context.Context) (string, error) {
 	g.keywordScoreMu.Lock()
 	defer g.keywordScoreMu.Unlock()
+	return g.probeScoreFunction(ctx)
+}
+
+// probeScoreFunction expects keywordScoreMu to be held by the caller.
+func (g *pgRepository) probeScoreFunction(ctx context.Context) (string, error) {
 	if g.keywordScoreFunction != "" {
 		return g.keywordScoreFunction, nil
 	}
@@ -248,7 +256,7 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 	params types.RetrieveParams,
 ) ([]*types.RetrieveResult, error) {
 	logger.GetLogger(ctx).Infof("[Postgres] Keywords retrieval: query=%s, topK=%d", params.Query, params.TopK)
-	scoreFunction, err := g.resolveKeywordScoreFunction(ctx)
+	dialect, err := g.probeKeywordDialect(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -281,11 +289,8 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 		})
 	}
 
-	// Use ParadeDB's ||| operator for matching any token
-	conds = append(conds, clause.Expr{
-		SQL:  "content ||| ?",
-		Vars: []interface{}{params.Query},
-	})
+	// Dialect-specific match conditions (ParadeDB: content ||| ?, pg_textsearch: none).
+	conds = append(conds, dialect.matchConds(params.Query)...)
 
 	// Filter by is_enabled = true or NULL (NULL means enabled for historical data)
 	conds = append(conds, clause.Expr{
@@ -295,23 +300,10 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 	if exclusion := generatedQuestionExclusionClause(params.ExcludeGeneratedQuestionKBIDs); exclusion != nil {
 		conds = append(conds, exclusion)
 	}
-	conds = append(conds, clause.OrderBy{Columns: []clause.OrderByColumn{
-		{Column: clause.Column{Name: "score"}, Desc: true},
-	}})
+	conds = append(conds, dialect.orderBy(params.Query))
 
 	var embeddingDBList []pgVectorWithScore
-	err = g.db.WithContext(ctx).Clauses(conds...).
-		Select([]string{
-			scoreFunction + "(id) as score",
-			"id",
-			"content",
-			"source_id",
-			"source_type",
-			"chunk_id",
-			"knowledge_id",
-			"knowledge_base_id",
-			"tag_id",
-		}).
+	err = dialect.applySelect(g.db.WithContext(ctx).Clauses(conds...), params.Query).
 		Limit(int(params.TopK)).
 		Find(&embeddingDBList).Error
 
@@ -322,6 +314,11 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 	if err != nil {
 		logger.GetLogger(ctx).Errorf("[Postgres] Keywords retrieval failed: %v", err)
 		return nil, err
+	}
+	if kept := dialect.keepMatches(embeddingDBList); len(kept) != len(embeddingDBList) {
+		logger.GetLogger(ctx).Debugf("[Postgres] Keywords retrieval dropped %d zero-score rows",
+			len(embeddingDBList)-len(kept))
+		embeddingDBList = kept
 	}
 
 	logger.GetLogger(ctx).Infof("[Postgres] Keywords retrieval found %d results", len(embeddingDBList))
