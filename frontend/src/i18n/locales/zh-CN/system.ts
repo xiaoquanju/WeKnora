@@ -10,6 +10,7 @@ export default {
     count: '启动数量（1–100）',
     batchLimit: '最多启动',
     totalCount: '共 {count} 份资料',
+    unavailableTenants: '以下空间的数据库暂时连不上，它们的资料没有显示：{ids}',
     batchStart: '批量整理 Wiki',
     confirmBatchScoped: '按当前搜索“{search}”，从等待最久的资料开始，安排最多 {count} 份 Wiki 待办？',
     confirmBatchAll: '从全平台等待最久的资料开始，安排最多 {count} 份 Wiki 待办？',

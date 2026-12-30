@@ -115,10 +115,11 @@ type poolCache struct {
 	grace    time.Duration
 	retiring map[*gorm.DB]*time.Timer
 	closed   bool
-	// epochs counts per-tenant invalidations. A dial that started before an
-	// invalidation must not install its handle afterwards, or a disabled or
-	// re-probed plane would get its pool back.
-	epochs map[uint64]uint64
+	// generations counts per-tenant invalidations. It is the single
+	// invalidation clock of the data plane: the router samples it before it
+	// reads the catalog, and neither a cached routing decision nor a dialled
+	// pool is installed once the tenant's generation has moved on.
+	generations map[uint64]uint64
 }
 
 func newPoolCache(open func(string) (*gorm.DB, error), onEvict func(uint64)) *poolCache {
@@ -131,8 +132,8 @@ func newPoolCache(open func(string) (*gorm.DB, error), onEvict func(uint64)) *po
 		now:      time.Now,
 		onEvict:  onEvict,
 		grace:    poolLimitsFromEnv().retireGrace(),
-		retiring: make(map[*gorm.DB]*time.Timer),
-		epochs:   make(map[uint64]uint64),
+		retiring:    make(map[*gorm.DB]*time.Timer),
+		generations: make(map[uint64]uint64),
 	}
 }
 
@@ -165,7 +166,11 @@ func envDurationSeconds(name string, fallback time.Duration) time.Duration {
 }
 
 func openPostgresGORM(dsn string) (*gorm.DB, error) {
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+	conn, err := openPoolDB(dsn)
+	if err != nil {
+		return nil, err
+	}
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: conn}), &gorm.Config{
 		NowFunc: func() time.Time { return time.Now().UTC() },
 	})
 	if err != nil {
@@ -240,26 +245,38 @@ func (c *poolCache) notify(tenants []uint64) {
 	}
 }
 
-// lookup returns the cached handle for (tenantID, dsn), touching its LRU slot,
-// and the tenant's invalidation epoch observed under the same lock.
-func (c *poolCache) lookup(tenantID uint64, dsn string) (*gorm.DB, uint64, []uint64) {
+// generation returns tenantID's invalidation generation.
+func (c *poolCache) generation(tenantID uint64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.generations[tenantID]
+}
+
+// lookup returns the cached handle for (tenantID, dsn), touching its LRU slot.
+func (c *poolCache) lookup(tenantID uint64, dsn string) (*gorm.DB, []uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
 	evicted := c.expireLocked(now)
-	epoch := c.epochs[tenantID]
 	if entry, ok := c.entries[tenantID]; ok && entry.dsn == dsn {
 		entry.lastUsed = now
 		c.lru.MoveToFront(entry.elem)
-		return entry.db, epoch, evicted
+		return entry.db, evicted
 	}
-	return nil, epoch, evicted
+	return nil, evicted
 }
 
-// get returns the handle for tenantID, reusing the cached pool when the DSN
-// is unchanged. A changed connection config replaces the pool.
+// get returns the handle for tenantID under its current generation.
 func (c *poolCache) get(tenantID uint64, dsn string) (*gorm.DB, error) {
-	db, _, evicted := c.lookup(tenantID, dsn)
+	return c.getAt(tenantID, dsn, c.generation(tenantID))
+}
+
+// getAt returns the handle for tenantID, reusing the cached pool when the DSN
+// is unchanged. A changed connection config replaces the pool. generation is
+// the tenant's generation observed before the caller read the DSN from the
+// catalog; a dial for an older generation is never cached.
+func (c *poolCache) getAt(tenantID uint64, dsn string, generation uint64) (*gorm.DB, error) {
+	db, evicted := c.lookup(tenantID, dsn)
 	c.notify(evicted)
 	if db != nil {
 		return db, nil
@@ -267,7 +284,7 @@ func (c *poolCache) get(tenantID uint64, dsn string) (*gorm.DB, error) {
 	key := strconv.FormatUint(tenantID, 10) + "\x00" + dsn
 	v, err, _ := c.dials.Do(key, func() (any, error) {
 		// A caller that finished the same dial just before us installed it.
-		db, epoch, evicted := c.lookup(tenantID, dsn)
+		db, evicted := c.lookup(tenantID, dsn)
 		c.notify(evicted)
 		if db != nil {
 			return db, nil
@@ -276,7 +293,7 @@ func (c *poolCache) get(tenantID uint64, dsn string) (*gorm.DB, error) {
 		if err != nil {
 			return nil, err
 		}
-		return c.install(tenantID, dsn, db, epoch)
+		return c.install(tenantID, dsn, db, generation)
 	})
 	if err != nil {
 		return nil, err
@@ -287,18 +304,18 @@ func (c *poolCache) get(tenantID uint64, dsn string) (*gorm.DB, error) {
 // install caches a freshly dialled handle, retiring the pool it replaces and
 // the least recently used pools beyond the budget.
 //
-// epoch is the tenant's invalidation epoch observed before the dial. When the
+// generation is the tenant's generation observed before the dial. When the
 // tenant was invalidated while the dial was in flight, the handle still serves
 // the callers that are waiting for it but is retired at once instead of being
 // cached: the next request must re-read the catalog and dial again.
-func (c *poolCache) install(tenantID uint64, dsn string, db *gorm.DB, epoch uint64) (*gorm.DB, error) {
+func (c *poolCache) install(tenantID uint64, dsn string, db *gorm.DB, generation uint64) (*gorm.DB, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		_ = database.CloseDB(db)
 		return nil, errPoolCacheClosed
 	}
-	if c.epochs[tenantID] != epoch {
+	if c.generations[tenantID] != generation {
 		c.retireLocked(db)
 		c.mu.Unlock()
 		return db, nil
@@ -334,7 +351,7 @@ func (c *poolCache) install(tenantID uint64, dsn string, db *gorm.DB, epoch uint
 func (c *poolCache) invalidate(tenantID uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.epochs[tenantID]++
+	c.generations[tenantID]++
 	if entry, ok := c.entries[tenantID]; ok {
 		c.removeLocked(entry)
 	}

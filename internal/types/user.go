@@ -25,13 +25,6 @@ type UserPreferences struct {
 	// BrowserSearchInstructions customizes browser search for this user. Nil/empty uses the platform default.
 	BrowserSearchInstructions *string `json:"browser_search_instructions,omitempty"`
 
-	// DefaultKnowledgeDataPlaneMode is the mode used when this user creates a
-	// workspace without an explicit knowledge_data_plane_mode. It survives
-	// deleting the workspace created at registration, so the registration
-	// choice remains the account's default for later workspaces. Nil/empty
-	// falls back to the platform default (shared).
-	DefaultKnowledgeDataPlaneMode *KnowledgeDataPlaneMode `json:"default_knowledge_data_plane_mode,omitempty"`
-
 	// LastActiveTenantID remembers the last workspace the user actively
 	// switched into, so a fresh login (new device, cleared browser, new
 	// refresh token) lands them back in that workspace instead of always

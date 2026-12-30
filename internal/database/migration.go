@@ -22,6 +22,7 @@ import (
 	sqlite3migrate "github.com/golang-migrate/migrate/v4/database/sqlite3"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/lib/pq"
 )
 
 var (
@@ -103,12 +104,24 @@ func RunMigrations(dsn string) error {
 // this database holds one tenant's real knowledge rows. The run fails with the
 // dirty version instead, leaving the decision to an operator.
 func RunDataPlaneMigrations(dsn string) error {
-	return RunMigrationsWithOptions(dsn, MigrationOptions{
+	return RunMigrationsWithOptions(dsn, DataPlaneMigrationOptions())
+}
+
+// DataPlaneMigrationsTable is the version table of the data plane migration
+// group. It differs from the control plane's schema_migrations, so the two
+// chains can never read each other's version even if pointed at one database.
+const DataPlaneMigrationsTable = "dataplane_schema_migrations"
+
+// DataPlaneMigrationOptions selects the data plane migration group, its own
+// version table, no dirty auto-recovery and no process-wide state tracking.
+func DataPlaneMigrationOptions() MigrationOptions {
+	return MigrationOptions{
 		Source:            migrations.DataPlaneFS,
 		SourceSubdir:      "dataplane",
+		MigrationsTable:   DataPlaneMigrationsTable,
 		AutoRecoverDirty:  false,
 		SkipStateTracking: true,
-	})
+	}
 }
 
 // MigrationOptions configures migration behavior
@@ -138,6 +151,14 @@ type MigrationOptions struct {
 	// probe or provisioning run cannot overwrite the control-plane version
 	// surfaced by the system info endpoint.
 	SkipStateTracking bool
+
+	// MigrationsTable overrides golang-migrate's version table (PostgreSQL
+	// only). Empty keeps the default schema_migrations.
+	MigrationsTable string
+
+	// PostgresDialer replaces lib/pq's network dialer. Dedicated data planes
+	// pass one that enforces the outbound SSRF policy on every dial.
+	PostgresDialer pq.Dialer
 }
 
 // migrationStateTracker keeps secondary migration runs from clobbering the
@@ -229,14 +250,36 @@ func parsePostgresMigrateConfig(dsn string) (string, *postgresmigrate.Config, er
 	return migrate.FilterCustomQuery(purl).String(), cfg, nil
 }
 
-func openPostgresMigrateDriver(dsn string) (migratedb.Driver, error) {
+// withMigrationsTable sets x-migrations-table on a postgres:// URL.
+func withMigrationsTable(dsn, table string) (string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return "", errors.New("a custom migrations table needs a postgres:// URL")
+	}
+	q := u.Query()
+	q.Set("x-migrations-table", table)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func openPostgresMigrateDriver(dsn string, dialer pq.Dialer) (migratedb.Driver, error) {
 	connDSN, cfg, err := parsePostgresMigrateConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
-	sqlDB, err := sql.Open("postgres", connDSN)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open postgres db for migration: %w", err)
+	var sqlDB *sql.DB
+	if dialer != nil {
+		connector, cerr := pq.NewConnector(connDSN)
+		if cerr != nil {
+			return nil, fmt.Errorf("failed to parse postgres connection for migration: %w", cerr)
+		}
+		connector.Dialer(dialer)
+		sqlDB = sql.OpenDB(connector)
+	} else {
+		sqlDB, err = sql.Open("postgres", connDSN)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open postgres db for migration: %w", err)
+		}
 	}
 	ctx := context.Background()
 	conn, err := sqlDB.Conn(ctx)
@@ -298,7 +341,13 @@ func openMigrateInstance(dsn string, opts MigrationOptions) (*migrate.Migrate, *
 		dbDriver, sqliteSQLDB, err = openSQLiteMigrateDriver(dbPath)
 	} else {
 		dbName = "postgres"
-		dbDriver, err = openPostgresMigrateDriver(dsn)
+		if opts.MigrationsTable != "" {
+			dsn, err = withMigrationsTable(dsn, opts.MigrationsTable)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		dbDriver, err = openPostgresMigrateDriver(dsn, opts.PostgresDialer)
 	}
 	if err != nil {
 		return nil, nil, err

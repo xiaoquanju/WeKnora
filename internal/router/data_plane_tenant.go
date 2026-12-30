@@ -1,7 +1,6 @@
 package router
 
 import (
-	stderrors "errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 // DataPlaneTenantHandlers lets a workspace inspect and configure its dedicated
@@ -22,8 +20,8 @@ type DataPlaneTenantHandlers struct {
 }
 
 // NewDataPlaneTenantHandlers builds the workspace-facing handlers.
-func NewDataPlaneTenantHandlers(control *gorm.DB, router dataplane.Router) *DataPlaneTenantHandlers {
-	return &DataPlaneTenantHandlers{manager: dataplane.NewManager(control, router)}
+func NewDataPlaneTenantHandlers(manager *dataplane.Manager) *DataPlaneTenantHandlers {
+	return &DataPlaneTenantHandlers{manager: manager}
 }
 
 func parseTenantDataPlaneID(c *gin.Context) (uint64, bool) {
@@ -40,19 +38,20 @@ func parseTenantDataPlaneID(c *gin.Context) (uint64, bool) {
 // fragments, so they are logged and replaced with a generic message.
 func abortDataPlaneTenantError(c *gin.Context, message string, err error) {
 	ctx := c.Request.Context()
-	switch {
-	case stderrors.Is(err, dataplane.ErrTenantNotFound):
-		_ = c.Error(apperrors.NewNotFoundError("workspace not found"))
-	case stderrors.Is(err, dataplane.ErrNotDedicated):
-		_ = c.Error(apperrors.NewBadRequestError("workspace does not use a dedicated data plane"))
-	case stderrors.Is(err, dataplane.ErrAlreadyConfigured):
-		_ = c.Error(apperrors.NewConflictError("workspace dedicated data plane is already configured"))
-	case stderrors.Is(err, dataplane.ErrInvalidConfig):
-		logger.Warnf(ctx, "[DataPlane] invalid dedicated data plane configuration: %v", err)
-		_ = c.Error(apperrors.NewValidationError("invalid connection configuration"))
-	default:
+	code, msg, ok := dataPlaneErrorStatus(err)
+	if !ok {
 		logger.Errorf(ctx, "[DataPlane] %s: %v", message, err)
 		_ = c.Error(apperrors.NewInternalServerError(message))
+		return
+	}
+	switch code {
+	case http.StatusNotFound:
+		_ = c.Error(apperrors.NewNotFoundError(msg))
+	case http.StatusConflict:
+		_ = c.Error(apperrors.NewConflictError(msg))
+	default:
+		logger.Warnf(ctx, "[DataPlane] %s: %v", msg, err)
+		_ = c.Error(apperrors.NewValidationError(msg))
 	}
 }
 

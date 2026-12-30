@@ -2,11 +2,9 @@ package dataplane
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -14,9 +12,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/types"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
-	"github.com/Tencent/WeKnora/migrations"
 	"github.com/golang-migrate/migrate/v4"
-	_ "github.com/lib/pq" // registers the "postgres" driver for lib/pq migrate probes
 )
 
 // resolveConfig turns the stored (already decrypted) ConnectionConfig into
@@ -44,6 +40,11 @@ func resolveConfig(cfg types.ConnectionConfig) (host, port, user, password, dbNa
 	if host == "" || user == "" || dbName == "" {
 		return "", "", "", "", "", "", fmt.Errorf(
 			"dedicated data plane connection config requires host, username and database")
+	}
+	// One plain host name or IP: pgx reads a comma as a multi-host list and a
+	// leading slash as a Unix socket, neither of which the SSRF check judges.
+	if strings.ContainsAny(host, ",/\\ \t\r\n") {
+		return "", "", "", "", "", "", fmt.Errorf("dedicated data plane host %q is not a single host name", host)
 	}
 	return host, port, user, password, dbName, sslMode, nil
 }
@@ -98,8 +99,8 @@ func connectionDialAddress(cfg types.ConnectionConfig) (string, error) {
 // PostgreSQL's default port is on the policy's blocked-port list, so a
 // dedicated database normally needs an explicit allow-list entry.
 //
-// Stored configurations are trusted and are NOT re-validated: this runs only
-// where a caller supplies a new connection.
+// This is the early, user-facing check when a connection is bound; every
+// later dial is checked again by the dialer itself (see dial.go).
 func ValidateConnectionAddr(cfg types.ConnectionConfig) error {
 	addr, err := connectionDialAddress(cfg)
 	if err != nil {
@@ -123,9 +124,9 @@ func ControlPlaneTablesPresent(ctx context.Context, cfg types.ConnectionConfig) 
 	if err != nil {
 		return false, err
 	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := openProbeDB(dsn)
 	if err != nil {
-		return false, fmt.Errorf("open dedicated data plane for control-plane check: %w", err)
+		return false, err
 	}
 	defer func() { _ = db.Close() }()
 	var present bool
@@ -172,9 +173,9 @@ func BM25Prerequisites(ctx context.Context, cfg types.ConnectionConfig) error {
 	if err != nil {
 		return err
 	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := openProbeDB(dsn)
 	if err != nil {
-		return fmt.Errorf("open dedicated data plane for BM25 check: %w", err)
+		return err
 	}
 	defer func() { _ = db.Close() }()
 	var p bm25Prerequisites
@@ -222,25 +223,20 @@ func timeoutSeconds(d time.Duration) int {
 	return s
 }
 
-// MigrateURL builds the postgres:// URL used by golang-migrate.
-// skipEmbedding is always false for a dedicated data plane: its retriever
-// tables (embeddings + BM25/HNSW indexes) are part of the schema we own.
-// Migrations get connect_timeout but no statement_timeout: building an index
+// MigrateURL builds the postgres:// URL used by golang-migrate. The data
+// plane group always creates its retriever tables, so no skip_embedding
+// option is passed. Migrations get connect_timeout but no statement_timeout: building an index
 // may legitimately run longer than any request.
 func MigrateURL(cfg types.ConnectionConfig) (string, error) {
 	host, port, user, password, dbName, sslMode, err := resolveConfig(cfg)
 	if err != nil {
 		return "", err
 	}
+	// BuildPostgresURL encodes through url.URL; the result is extended, never
+	// re-parsed, because a parse error would echo the URL (password included)
+	// into logs.
 	raw := database.BuildPostgresURL(user, password, host, port, dbName, sslMode, "false")
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("build dedicated data plane migrate URL: %w", err)
-	}
-	q := u.Query()
-	q.Set("connect_timeout", strconv.Itoa(timeoutSeconds(poolLimitsFromEnv().ConnectTimeout)))
-	u.RawQuery = q.Encode()
-	return u.String(), nil
+	return raw + "&connect_timeout=" + strconv.Itoa(timeoutSeconds(poolLimitsFromEnv().ConnectTimeout)), nil
 }
 
 // Probe checks a dedicated data plane and reports detected capabilities.
@@ -250,26 +246,24 @@ func Probe(ctx context.Context, cfg types.ConnectionConfig) (types.DataPlaneCapa
 	if err != nil {
 		return caps, err
 	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := openProbeDB(dsn)
 	if err != nil {
-		return caps, fmt.Errorf("open dedicated data plane for probe: %w", err)
+		return caps, err
 	}
 	defer func() { _ = db.Close() }()
 	if err := db.PingContext(ctx); err != nil {
 		return caps, fmt.Errorf("ping dedicated data plane: %w", err)
 	}
 	var hasVector, hasPGSearch, hasTextSearch, hasBM25Index bool
-	var textSearchVersion string
 	// pg_indexes (not pg_index) has the indexname column.
 	if err := db.QueryRowContext(ctx, `
 		SELECT
 			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector'),
 			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search'),
 			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch'),
-			COALESCE((SELECT extversion FROM pg_extension WHERE extname = 'pg_textsearch'), ''),
 			EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public'
 				AND indexname = 'embeddings_search_idx')
-	`).Scan(&hasVector, &hasPGSearch, &hasTextSearch, &textSearchVersion, &hasBM25Index); err != nil {
+	`).Scan(&hasVector, &hasPGSearch, &hasTextSearch, &hasBM25Index); err != nil {
 		return caps, fmt.Errorf("inspect dedicated data plane extensions: %w", err)
 	}
 	var version string
@@ -278,21 +272,14 @@ func Probe(ctx context.Context, cfg types.ConnectionConfig) (types.DataPlaneCapa
 	}
 	caps.ServerVersion = version
 	caps.HasVector = hasVector
-	// Keep the JSON field for the frontend: it now means "any BM25 dialect".
-	caps.HasPGSearch = hasPGSearch || hasTextSearch
-	caps.HasTextSearch = hasTextSearch
 	caps.HasBM25Index = hasBM25Index
-	caps.BM25DialectVersion = textSearchVersion
+	// Same precedence as the retriever's dialect detection.
 	switch {
 	case hasPGSearch:
 		caps.BM25Dialect = "pg_search"
 	case hasTextSearch:
 		caps.BM25Dialect = "pg_textsearch"
 	}
-	// Probe only reads the catalog; Capabilities adds the schema version /
-	// dirty gate. Without embeddings_search_idx keyword retrieval fails at
-	// query time (migration 000002 only warns when it cannot build it).
-	caps.RetrieverReady = hasVector && caps.HasPGSearch && hasBM25Index
 	return caps, nil
 }
 
@@ -312,11 +299,7 @@ func Capabilities(ctx context.Context, cfg types.ConnectionConfig) (types.DataPl
 	if err != nil {
 		return caps, err
 	}
-	version, dirty, err := database.GetMigrationVersionWithOptions(migrateURL, database.MigrationOptions{
-		Source:            migrations.DataPlaneFS,
-		SourceSubdir:      "dataplane",
-		SkipStateTracking: true,
-	})
+	version, dirty, err := dataPlaneSchemaState(migrateURL)
 	if err != nil {
 		if !errors.Is(err, migrate.ErrNilVersion) {
 			return caps, fmt.Errorf("read dedicated data plane schema version: %w", err)
@@ -324,10 +307,8 @@ func Capabilities(ctx context.Context, cfg types.ConnectionConfig) (types.DataPl
 		version, dirty = 0, false
 	}
 	caps.SchemaVersion = version
-	// Unlike Probe, Capabilities must keep the version/dirty gate: a plane with
-	// extensions but unfinished or dirty migrations is not retriever-ready.
-	// caps.HasPGSearch already means (pg_search || pg_textsearch).
-	caps.RetrieverReady = caps.HasVector && caps.HasPGSearch && caps.HasBM25Index &&
+	caps.SchemaDirty = dirty
+	caps.RetrieverReady = caps.HasVector && caps.BM25Dialect != "" && caps.HasBM25Index &&
 		version >= dataPlaneSchemaVersion && !dirty
 	return caps, nil
 }

@@ -237,6 +237,13 @@ func CreateRetrieveEngineFromPayload(
 	return resolveBoundEngine(ctx, registry, ownership, tenantID, *vectorStoreID)
 }
 
+// usesServerDatabase reports whether an engine stores its index in the
+// database the server itself is connected to, rather than in an external
+// service with its own endpoint.
+func usesServerDatabase(engine types.RetrieverEngineType) bool {
+	return engine == types.PostgresRetrieverEngineType || engine == types.SQLiteRetrieverEngineType
+}
+
 // resolveBoundEngine is the shared ownership-verified lookup path used by
 // both CreateRetrieveEngineForKB and CreateRetrieveEngineFromPayload. It
 // returns sentinel errors so that handlers can classify them (for example,
@@ -287,6 +294,23 @@ func resolveBoundEngine(
 			"reason":    "store engine could not be resolved",
 		})
 		return nil, classifyLookupError(err)
+	}
+
+	// A Postgres or SQLite store has no connection of its own: it uses the
+	// database the server is attached to ("use_default_connection"). For a
+	// dedicated workspace that database is the workspace's own PostgreSQL,
+	// never the shared control plane, so the binding resolves to the data
+	// plane engine. Without this the vectors of an isolated workspace would be
+	// written into the shared database, and retrieval there would come back
+	// empty because its chunks live elsewhere.
+	if usesServerDatabase(svc.EngineType()) {
+		engine, err := resolveDataPlaneEngine(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if engine != nil {
+			return engine, nil
+		}
 	}
 
 	// Build the composite directly from the resolved service.

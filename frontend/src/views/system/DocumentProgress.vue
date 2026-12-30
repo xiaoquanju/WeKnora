@@ -10,6 +10,13 @@
       </span>
     </div>
 
+    <t-alert
+      v-if="unavailableTenants.length"
+      theme="warning"
+      class="dp-unavailable"
+      :message="t('documentProgress.unavailableTenants', { ids: unavailableTenants.join(', ') })"
+    />
+
     <div class="dp-toolbar">
       <div class="dp-filters">
         <t-input
@@ -309,6 +316,7 @@ const emit = defineEmits<{
 const { t, locale } = useI18n()
 const documents = ref<DocumentProgress[]>([])
 const total = ref(0)
+const unavailableTenants = ref<number[]>([])
 const page = ref(1)
 const pageSize = 25
 const searchDraft = ref('')
@@ -439,6 +447,7 @@ async function reload(showSpinner = true) {
     }
     documents.value = response.data.documents
     total.value = response.data.total
+    unavailableTenants.value = response.data.unavailable_tenants ?? []
     loadedOnce.value = true
     error.value = ''
   } catch {
@@ -551,6 +560,10 @@ onUnmounted(() => { alive = false; listVersion++; detailVersion++ })
     border-radius: 2px;
     background: var(--td-brand-color);
   }
+}
+
+.dp-unavailable {
+  margin-bottom: 12px;
 }
 
 .dp-total-pill {

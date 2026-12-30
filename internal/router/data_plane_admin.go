@@ -10,7 +10,6 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 // DataPlaneAdminHandlers exposes the dedicated knowledge data plane state.
@@ -20,8 +19,8 @@ type DataPlaneAdminHandlers struct {
 }
 
 // NewDataPlaneAdminHandlers builds the management handlers.
-func NewDataPlaneAdminHandlers(control *gorm.DB, router dataplane.Router) *DataPlaneAdminHandlers {
-	return &DataPlaneAdminHandlers{manager: dataplane.NewManager(control, router)}
+func NewDataPlaneAdminHandlers(manager *dataplane.Manager) *DataPlaneAdminHandlers {
+	return &DataPlaneAdminHandlers{manager: manager}
 }
 
 func parseTenantIDForDataPlane(c *gin.Context) (uint64, bool) {
@@ -33,27 +32,37 @@ func parseTenantIDForDataPlane(c *gin.Context) (uint64, bool) {
 	return id, true
 }
 
-// writeDataPlaneError maps a manager error to a response. Driver, migration
-// and probe errors can carry host names, user names and DSN fragments, so the
-// raw text is logged and never returned — only the sentinel cases get a
-// specific status and message.
-func writeDataPlaneError(c *gin.Context, status int, message string, err error) {
+// dataPlaneErrorStatus maps a manager sentinel error to an HTTP status and a
+// fixed message. ok=false means the error is not a sentinel: driver,
+// migration and probe errors can carry host names, user names and DSN
+// fragments, so callers log them and return a generic message instead. Both
+// the admin and the workspace endpoints use this one mapping.
+func dataPlaneErrorStatus(err error) (status int, message string, ok bool) {
 	switch {
 	case errors.Is(err, dataplane.ErrTenantNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "tenant not found"})
+		return http.StatusNotFound, "workspace not found", true
 	case errors.Is(err, dataplane.ErrStoreMissing):
-		c.JSON(http.StatusNotFound, gin.H{"error": "tenant has no dedicated data plane"})
+		return http.StatusNotFound, "workspace has no configured dedicated data plane", true
 	case errors.Is(err, dataplane.ErrNotDedicated):
-		c.JSON(http.StatusConflict, gin.H{"error": "tenant does not use a dedicated data plane"})
+		return http.StatusConflict, "workspace does not use a dedicated data plane", true
 	case errors.Is(err, dataplane.ErrAlreadyConfigured):
-		c.JSON(http.StatusConflict, gin.H{"error": "tenant dedicated data plane is already configured"})
+		return http.StatusConflict, "workspace dedicated data plane is already configured", true
 	case errors.Is(err, dataplane.ErrInvalidConfig):
-		logger.Warnf(c.Request.Context(), "[DataPlaneAdmin] invalid dedicated data plane configuration: %v", err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid connection configuration"})
-	default:
-		logger.Errorf(c.Request.Context(), "[DataPlaneAdmin] %s: %v", message, err)
-		c.JSON(status, gin.H{"error": message})
+		return http.StatusBadRequest, "invalid connection configuration", true
 	}
+	return 0, "", false
+}
+
+func writeDataPlaneError(c *gin.Context, status int, message string, err error) {
+	if code, msg, ok := dataPlaneErrorStatus(err); ok {
+		if code == http.StatusBadRequest {
+			logger.Warnf(c.Request.Context(), "[DataPlaneAdmin] %s: %v", msg, err)
+		}
+		c.JSON(code, gin.H{"error": msg})
+		return
+	}
+	logger.Errorf(c.Request.Context(), "[DataPlaneAdmin] %s: %v", message, err)
+	c.JSON(status, gin.H{"error": message})
 }
 
 // GetDataPlaneStatus returns mode, connection status, capabilities and last probe time.
@@ -126,8 +135,13 @@ func (h *DataPlaneAdminHandlers) UpdateDataPlaneStatus(c *gin.Context) {
 			writeDataPlaneError(c, http.StatusBadGateway, "failed to enable the dedicated data plane", err)
 			return
 		}
+	case "upgrade":
+		if _, err := h.manager.Upgrade(ctx, tenantID); err != nil {
+			writeDataPlaneError(c, http.StatusBadGateway, "failed to upgrade the dedicated data plane schema", err)
+			return
+		}
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "action must be probe, disable, enable or configure"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "action must be probe, upgrade, disable, enable or configure"})
 		return
 	}
 	view, err := h.manager.Status(ctx, tenantID)

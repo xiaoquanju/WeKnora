@@ -196,6 +196,9 @@ func (h *HousekeepingService) StopWithin(timeout time.Duration) {
 // runSweep is exported on the type for testability — tests can drive a
 // single sweep without waiting for the cron tick.
 func (h *HousekeepingService) runSweep(ctx context.Context) {
+	// Enumerate (and dial) the planes once per sweep; every sub-sweep below
+	// reuses the same list.
+	ctx = context.WithValue(ctx, sweepPlanesKey{}, h.resolvePlanes(ctx))
 	threshold := h.staleThreshold()
 	cutoff := time.Now().UTC().Add(-threshold)
 	// Finalize rows can outlive every document's finalizing state, so they
@@ -388,10 +391,21 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 // op is treated as one its consumer will never take.
 const wikiHoldLimit = 48 * time.Hour
 
-// planes enumerates every knowledge plane this sweep must visit. A plane whose
-// dedicated database cannot be resolved is skipped with a warning instead of
-// aborting: the other tenants still need their maintenance.
+type sweepPlanesKey struct{}
+
+// planes returns the knowledge planes this sweep visits: the list resolved
+// once at the start of runSweep, or a fresh one outside a sweep.
 func (h *HousekeepingService) planes(ctx context.Context) []apprepo.DataPlane {
+	if planes, ok := ctx.Value(sweepPlanesKey{}).([]apprepo.DataPlane); ok {
+		return planes
+	}
+	return h.resolvePlanes(ctx)
+}
+
+// resolvePlanes enumerates every usable knowledge plane. A plane whose
+// dedicated database cannot be opened is skipped with a warning instead of
+// aborting: the other tenants still need their maintenance.
+func (h *HousekeepingService) resolvePlanes(ctx context.Context) []apprepo.DataPlane {
 	planes, err := apprepo.DataPlanes(ctx, h.router, h.db)
 	if err != nil {
 		logger.Warnf(ctx, "[Housekeeping] enumerating data planes failed: %v", err)

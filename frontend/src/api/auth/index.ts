@@ -347,6 +347,7 @@ export interface MembershipInfo {
   tenant_id: number
   tenant_name?: string
   role: string
+  knowledge_data_plane_mode?: KnowledgeDataPlaneMode
 }
 
 /**

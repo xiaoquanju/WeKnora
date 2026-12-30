@@ -400,13 +400,9 @@ func (h *TenantHandler) CreateTenant(c *gin.Context) {
 			}
 		}
 
-		// An explicit request wins; otherwise the account's registration
-		// choice (persisted in users.preferences) is the default. The
-		// cross-tenant catalog-manager path above keeps its full payload.
+		// Each workspace states its own mode when it is created; an empty
+		// value means shared. Nothing is inherited from earlier choices.
 		mode := req.KnowledgeDataPlaneMode
-		if mode == "" && caller.Preferences.DefaultKnowledgeDataPlaneMode != nil {
-			mode = *caller.Preferences.DefaultKnowledgeDataPlaneMode
-		}
 		if mode != "" && !mode.IsValid() {
 			c.Error(errors.NewValidationError("invalid knowledge_data_plane_mode"))
 			return

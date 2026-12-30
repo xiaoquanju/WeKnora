@@ -231,9 +231,10 @@ type DataPlane struct {
 	// TenantID is the dedicated tenant this plane belongs to; 0 identifies the
 	// control plane, which holds every shared tenant.
 	TenantID uint64
-	// Err is set when a dedicated plane could not be resolved. A platform-wide
-	// sweep must skip such a plane instead of aborting: the remaining planes
-	// still need their maintenance, and skipping only defers this one.
+	// Err is set when a bound, active dedicated plane could not be opened
+	// (its database is unreachable). A platform-wide sweep skips such a plane
+	// instead of aborting: the others still need maintenance, and skipping
+	// only defers this one. User-facing reads report it as unavailable.
 	Err error
 }
 
@@ -244,9 +245,14 @@ func (p DataPlane) Dedicated() bool { return p.TenantID != 0 }
 func (p DataPlane) Usable() bool { return p.Err == nil && p.DB != nil }
 
 // DataPlanes enumerates every knowledge plane a platform-wide scan must visit:
-// the control plane plus one handle per dedicated tenant. With no router
+// the control plane plus one handle per active dedicated plane. With no router
 // configured the control plane is the only plane, so single-database
 // deployments keep their existing behaviour.
+//
+// Dedicated workspaces whose plane is not bound yet (no store row) or is
+// disabled are not listed at all: an unbound plane can hold no rows, and a
+// disabled one must not be dialled. Neither may break a scan over everyone
+// else's data, and neither costs a connection.
 func DataPlanes(
 	ctx context.Context, router interfaces.DataPlaneRouter, control *gorm.DB,
 ) ([]DataPlane, error) {
@@ -254,9 +260,10 @@ func DataPlanes(
 		return []DataPlane{{DB: control}}, nil
 	}
 	var tenantIDs []uint64
-	if err := control.WithContext(ctx).Model(&types.Tenant{}).
-		Where("knowledge_data_plane_mode = ?", types.KnowledgeDataPlaneDedicated).
-		Pluck("id", &tenantIDs).Error; err != nil {
+	if err := control.WithContext(ctx).Model(&types.TenantDataStore{}).
+		Where("status = ?", types.DataStoreActive).
+		Order("tenant_id").
+		Pluck("tenant_id", &tenantIDs).Error; err != nil {
 		return nil, fmt.Errorf("enumerate dedicated data planes: %w", err)
 	}
 	planes := make([]DataPlane, 0, len(tenantIDs)+1)

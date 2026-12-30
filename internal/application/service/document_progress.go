@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -96,6 +97,29 @@ type DocumentProgressResponse struct {
 	Total     int64              `json:"total"`
 	Page      int                `json:"page"`
 	PageSize  int                `json:"page_size"`
+	// UnavailableTenants lists dedicated workspaces whose database could not
+	// be reached. Their documents are missing from this page; the console says
+	// so instead of failing for every other workspace.
+	UnavailableTenants []uint64 `json:"unavailable_tenants,omitempty"`
+}
+
+// progressInBatch bounds IN lists against control-plane tables: the console
+// may resolve state for tens of thousands of documents, and PostgreSQL caps a
+// statement at 65535 bind parameters.
+const progressInBatch = 1000
+
+// inBatches calls fn for consecutive slices of at most progressInBatch items.
+func inBatches[T any](items []T, fn func([]T) error) error {
+	for start := 0; start < len(items); start += progressInBatch {
+		end := start + progressInBatch
+		if end > len(items) {
+			end = len(items)
+		}
+		if err := fn(items[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DocumentFailure is a bounded projection of an immutable dead-letter record.
@@ -520,9 +544,11 @@ func (s *DocumentProgressService) List(
 
 // documents reads the candidate documents of every knowledge plane. Only the
 // predicates that need no control-plane row are pushed down.
+//
+// unavailable lists dedicated workspaces whose plane could not be opened.
 func (s *DocumentProgressService) documents(
 	ctx context.Context, f DocumentProgressFilter, id string,
-) ([]progressDocumentRow, error) {
+) (rows []progressDocumentRow, unavailable []uint64, err error) {
 	search := strings.ToLower(strings.TrimSpace(f.Search))
 	var pattern string
 	var matchedKBs []string
@@ -533,23 +559,21 @@ func (s *DocumentProgressService) documents(
 		if err := s.db.WithContext(ctx).Model(&types.KnowledgeBase{}).
 			Where(`LOWER(name) LIKE ? ESCAPE '\'`, pattern).
 			Pluck("id", &matchedKBs).Error; err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	planes, err := apprepo.DataPlanes(ctx, s.router, s.db)
+	planes, err := s.planesFor(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var rows []progressDocumentRow
 	for _, plane := range planes {
 		if !plane.Usable() {
-			// Skipping an unresolvable plane would silently drop that tenant's
-			// documents from the console, which reads as "no documents at all".
-			// Fail the request instead so the operator sees the real problem.
-			if plane.Err != nil {
-				return nil, fmt.Errorf("knowledge plane of tenant %d is unavailable: %w", plane.TenantID, plane.Err)
-			}
-			return nil, fmt.Errorf("knowledge plane of tenant %d is unavailable", plane.TenantID)
+			// One unreachable workspace database must not take the console down
+			// for everyone; it is reported instead of silently dropped.
+			logger.Warnf(ctx, "[DocumentProgress] knowledge plane of tenant %d is unavailable: %v",
+				plane.TenantID, plane.Err)
+			unavailable = append(unavailable, plane.TenantID)
+			continue
 		}
 		q := plane.DB.WithContext(ctx).Model(&types.Knowledge{}).
 			Select("id, tenant_id, knowledge_base_id, title, file_name, parse_status, updated_at, created_at").
@@ -590,11 +614,21 @@ func (s *DocumentProgressService) documents(
 		}
 		var planeRows []progressDocumentRow
 		if err := q.Find(&planeRows).Error; err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rows = append(rows, planeRows...)
 	}
-	return rows, nil
+	return rows, unavailable, nil
+}
+
+// planesFor returns the planes to read: every plane for a list, only the
+// owning plane when one document ID is requested.
+func (s *DocumentProgressService) planesFor(ctx context.Context, id string) ([]apprepo.DataPlane, error) {
+	if id == "" || s.router == nil {
+		return apprepo.DataPlanes(ctx, s.router, s.db)
+	}
+	db, tenantID, err := s.router.ForKnowledgeID(ctx, id)
+	return []apprepo.DataPlane{{DB: db, TenantID: tenantID, Err: err}}, nil
 }
 
 // loadStates resolves every control-plane fact the console needs for the given
@@ -628,8 +662,15 @@ func (s *DocumentProgressService) loadStates(
 	control := s.db.WithContext(ctx)
 
 	var kbs []types.KnowledgeBase
-	if err := control.Select("id, tenant_id, name, indexing_strategy, wiki_config").
-		Where("id IN ?", kbIDs).Find(&kbs).Error; err != nil {
+	if err := inBatches(kbIDs, func(batch []string) error {
+		var part []types.KnowledgeBase
+		if err := control.Select("id, tenant_id, name, indexing_strategy, wiki_config").
+			Where("id IN ?", batch).Find(&part).Error; err != nil {
+			return err
+		}
+		kbs = append(kbs, part...)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	kbByID := make(map[string]*types.KnowledgeBase, len(kbs))
@@ -638,7 +679,14 @@ func (s *DocumentProgressService) loadStates(
 	}
 
 	var tenants []types.Tenant
-	if err := control.Select("id").Where("id IN ?", tenantIDs).Find(&tenants).Error; err != nil {
+	if err := inBatches(tenantIDs, func(batch []uint64) error {
+		var part []types.Tenant
+		if err := control.Select("id").Where("id IN ?", batch).Find(&part).Error; err != nil {
+			return err
+		}
+		tenants = append(tenants, part...)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	aliveTenants := make(map[uint64]struct{}, len(tenants))
@@ -650,56 +698,62 @@ func (s *DocumentProgressService) loadStates(
 		KnowledgeID string `gorm:"column:knowledge_id"`
 		Attempt     int    `gorm:"column:attempt"`
 	}
-	var attempts []attemptRow
-	if err := control.Model(&types.KnowledgeProcessingSpan{}).
-		Select("knowledge_id, MAX(attempt) AS attempt").
-		Where("knowledge_id IN ?", ids).
-		Group("knowledge_id").Scan(&attempts).Error; err != nil {
-		return nil, err
-	}
-	attemptValues := make([]int, 0, len(attempts))
-	for _, row := range attempts {
-		if state, ok := states[row.KnowledgeID]; ok {
-			state.attempt = row.Attempt
-		}
-		attemptValues = append(attemptValues, row.Attempt)
-	}
-
-	if len(attemptValues) > 0 {
-		var spans []progressSpanRow
-		if err := control.Model(&types.KnowledgeProcessingSpan{}).
-			Select("id, knowledge_id, attempt, name, kind, status, error_code, started_at, finished_at, updated_at").
-			Where("knowledge_id IN ? AND attempt IN ?", ids, attemptValues).
-			Order("id ASC").Find(&spans).Error; err != nil {
-			return nil, err
-		}
-		for _, span := range spans {
-			state, ok := states[span.KnowledgeID]
-			if !ok || span.Attempt != state.attempt {
-				continue
-			}
-			state.spans = append(state.spans, span)
-		}
-	}
-
-	var ops []types.TaskPendingOp
-	if err := control.Model(&types.TaskPendingOp{}).
-		Where("task_type = ? AND scope = ? AND dedup_key IN ?",
-			types.TypeWikiIngest, types.TaskScopeKnowledgeBase, ids).
-		Find(&ops).Error; err != nil {
-		return nil, err
-	}
-	for _, op := range ops {
-		if state, ok := states[op.DedupKey]; ok {
-			state.pendingOps = append(state.pendingOps, op)
-		}
-	}
-
 	var letters []types.TaskDeadLetter
-	if err := control.Model(&types.TaskDeadLetter{}).
-		Where("(scope = ? AND related_id IN ?) OR (scope = ? AND scope_id IN ?)",
-			types.TaskScopeKnowledgeBase, ids, types.TaskScopeKnowledge, ids).
-		Find(&letters).Error; err != nil {
+	if err := inBatches(ids, func(batch []string) error {
+		var attempts []attemptRow
+		if err := control.Model(&types.KnowledgeProcessingSpan{}).
+			Select("knowledge_id, MAX(attempt) AS attempt").
+			Where("knowledge_id IN ?", batch).
+			Group("knowledge_id").Scan(&attempts).Error; err != nil {
+			return err
+		}
+		attemptValues := make([]int, 0, len(attempts))
+		for _, row := range attempts {
+			if state, ok := states[row.KnowledgeID]; ok {
+				state.attempt = row.Attempt
+			}
+			attemptValues = append(attemptValues, row.Attempt)
+		}
+		if len(attemptValues) > 0 {
+			var spans []progressSpanRow
+			if err := control.Model(&types.KnowledgeProcessingSpan{}).
+				Select("id, knowledge_id, attempt, name, kind, status, error_code, started_at, finished_at, updated_at").
+				Where("knowledge_id IN ? AND attempt IN ?", batch, attemptValues).
+				Order("id ASC").Find(&spans).Error; err != nil {
+				return err
+			}
+			for _, span := range spans {
+				state, ok := states[span.KnowledgeID]
+				if !ok || span.Attempt != state.attempt {
+					continue
+				}
+				state.spans = append(state.spans, span)
+			}
+		}
+
+		var ops []types.TaskPendingOp
+		if err := control.Model(&types.TaskPendingOp{}).
+			Where("task_type = ? AND scope = ? AND dedup_key IN ?",
+				types.TypeWikiIngest, types.TaskScopeKnowledgeBase, batch).
+			Order("id ASC").Find(&ops).Error; err != nil {
+			return err
+		}
+		for _, op := range ops {
+			if state, ok := states[op.DedupKey]; ok {
+				state.pendingOps = append(state.pendingOps, op)
+			}
+		}
+
+		var part []types.TaskDeadLetter
+		if err := control.Model(&types.TaskDeadLetter{}).
+			Where("(scope = ? AND related_id IN ?) OR (scope = ? AND scope_id IN ?)",
+				types.TaskScopeKnowledgeBase, batch, types.TaskScopeKnowledge, batch).
+			Find(&part).Error; err != nil {
+			return err
+		}
+		letters = append(letters, part...)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	docByID := make(map[string]progressDocumentRow, len(docs))
@@ -746,10 +800,11 @@ func (s *DocumentProgressService) list(
 	ctx context.Context, f DocumentProgressFilter, id string,
 ) (*DocumentProgressResponse, error) {
 	result := &DocumentProgressResponse{Documents: []DocumentProgress{}, Page: f.Page, PageSize: f.PageSize}
-	docs, err := s.documents(ctx, f, id)
+	docs, unavailable, err := s.documents(ctx, f, id)
 	if err != nil {
 		return nil, err
 	}
+	result.UnavailableTenants = unavailable
 	states, err := s.loadStates(ctx, docs)
 	if err != nil {
 		return nil, err
@@ -871,6 +926,9 @@ func (s *DocumentProgressService) detail(ctx context.Context, id string) (*Docum
 		return nil, err
 	}
 	if len(page.Documents) == 0 {
+		if len(page.UnavailableTenants) > 0 {
+			return nil, fmt.Errorf("knowledge plane of tenant %d is unavailable", page.UnavailableTenants[0])
+		}
 		return nil, gorm.ErrRecordNotFound
 	}
 	doc := page.Documents[0]

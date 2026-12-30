@@ -68,26 +68,6 @@ func TestManagerStatusForSharedTenant(t *testing.T) {
 	require.ErrorIs(t, err, ErrTenantNotFound)
 }
 
-func TestManagerProvisionGuards(t *testing.T) {
-	m, _, control := setupManagerTest(t)
-	ctx := context.Background()
-	cfg := types.ConnectionConfig{Host: "127.0.0.1", Username: "u", Database: "d"}
-
-	err := m.Provision(ctx, 99999, cfg, "admin")
-	require.ErrorIs(t, err, ErrTenantNotFound)
-
-	require.NoError(t, control.Create(&types.Tenant{ID: 10000, Name: "t"}).Error)
-	require.NoError(t, control.Create(&types.Knowledge{ID: "legacy", TenantID: 10000}).Error)
-	err = m.Provision(ctx, 10000, cfg, "admin")
-	require.ErrorContains(t, err, "already has 1 knowledge rows")
-
-	require.NoError(t, control.Delete(&types.Knowledge{}, "id = ?", "legacy").Error)
-	require.NoError(t, control.Model(&types.Tenant{}).Where("id = ?", 10000).
-		Update("knowledge_data_plane_mode", types.KnowledgeDataPlaneDedicated).Error)
-	err = m.Provision(ctx, 10000, cfg, "admin")
-	require.ErrorContains(t, err, "runtime switch is unsupported")
-}
-
 func TestManagerDisableAndStatusView(t *testing.T) {
 	m, _, control := setupManagerTest(t)
 	ctx := context.Background()
@@ -147,7 +127,6 @@ func TestCapabilitiesAfterDataPlaneMigrations(t *testing.T) {
 	caps, err := Capabilities(context.Background(), cfg)
 	require.NoError(t, err)
 	require.True(t, caps.HasVector)
-	require.True(t, caps.HasPGSearch)
 	require.Equal(t, "pg_search", caps.BM25Dialect)
 	require.True(t, caps.HasBM25Index, "migrations must create embeddings_search_idx")
 	require.Equal(t, dataPlaneSchemaVersion, caps.SchemaVersion)
@@ -184,10 +163,7 @@ func TestCapabilitiesOnPGTextSearchDataPlane(t *testing.T) {
 	caps, err := Capabilities(context.Background(), cfg)
 	require.NoError(t, err)
 	require.True(t, caps.HasVector)
-	require.True(t, caps.HasTextSearch)
-	require.True(t, caps.HasPGSearch, "has_pg_search means any BM25 dialect, kept for the frontend")
 	require.Equal(t, "pg_textsearch", caps.BM25Dialect)
-	require.NotEmpty(t, caps.BM25DialectVersion)
 	require.True(t, caps.HasBM25Index)
 	require.Equal(t, dataPlaneSchemaVersion, caps.SchemaVersion)
 	require.True(t, caps.RetrieverReady,
@@ -222,7 +198,7 @@ func maskPlaceholderOrValue(v string) string {
 }
 
 // setupBarrierTest wires a Manager to a router that reads the real control
-// plane catalog, so the provisioning barrier is observed end to end.
+// plane catalog, so mode and store changes are observed end to end.
 func setupBarrierTest(t *testing.T) (*Manager, Router, *gorm.DB) {
 	t.Helper()
 	allowTestTargets(t)
@@ -242,56 +218,6 @@ func setupBarrierTest(t *testing.T) (*Manager, Router, *gorm.DB) {
 	})
 	t.Cleanup(r.Close)
 	return NewManager(control, r), r, control
-}
-
-// TestProvisionClosesSharedPlaneUntilItSettles pins the two-phase switch: while
-// the store is preparing the tenant's plane is refused (so no replica keeps
-// writing to the control plane), and a failed switch reopens it as shared.
-func TestProvisionClosesSharedPlaneUntilItSettles(t *testing.T) {
-	m, r, control := setupBarrierTest(t)
-	ctx := context.Background()
-	require.NoError(t, control.Create(&types.Tenant{ID: 10000, Name: "t"}).Error)
-
-	mode, err := r.Mode(ctx, 10000)
-	require.NoError(t, err)
-	require.Equal(t, types.KnowledgeDataPlaneShared, mode)
-
-	oldMigrate := runDataPlaneMigrations
-	t.Cleanup(func() { runDataPlaneMigrations = oldMigrate })
-	runDataPlaneMigrations = func(string) error { return errors.New("migrate failed") }
-
-	done := make(chan error, 1)
-	go func() {
-		// The migration fails after the settle wait, once the plane is closed.
-		done <- m.provision(ctx, 10000, types.ConnectionConfig{
-			Host: "db", Username: "u", Database: "d",
-		}, "admin", 300*time.Millisecond)
-	}()
-	require.Eventually(t, func() bool {
-		_, err := r.ForTenant(ctx, 10000)
-		return errors.Is(err, ErrProvisioning) && errors.Is(err, ErrNotReady)
-	}, 2*time.Second, 10*time.Millisecond, "the plane must be closed while preparing")
-
-	require.Error(t, <-done)
-	var store types.TenantDataStore
-	require.NoError(t, control.Where("tenant_id = ?", 10000).First(&store).Error)
-	require.Equal(t, types.DataStoreFailed, store.Status)
-	db, err := r.ForTenant(ctx, 10000)
-	require.NoError(t, err, "a failed switch must reopen the shared plane")
-	require.NotNil(t, db)
-}
-
-func TestProvisionRejectsAnyKnowledgePlaneRows(t *testing.T) {
-	m, _, control := setupBarrierTest(t)
-	require.NoError(t, control.Create(&types.Tenant{ID: 10000, Name: "t"}).Error)
-	require.NoError(t, control.Exec(`CREATE TABLE wiki_pages (id TEXT PRIMARY KEY, tenant_id INTEGER)`).Error)
-	require.NoError(t, control.Exec(`INSERT INTO wiki_pages (id, tenant_id) VALUES ('p', 10000)`).Error)
-
-	err := m.provision(context.Background(), 10000, types.ConnectionConfig{}, "admin", 0)
-	require.ErrorContains(t, err, "1 wiki_pages rows")
-	var n int64
-	require.NoError(t, control.Model(&types.TenantDataStore{}).Count(&n).Error)
-	require.Zero(t, n, "a rejected switch must not close the tenant's plane")
 }
 
 func TestRetireDisablesStore(t *testing.T) {
@@ -369,7 +295,8 @@ func TestManagerBindValidationAndSuccess(t *testing.T) {
 		require.Equal(t, "kb_10000", got.Database)
 		require.Equal(t, "disable", got.SSLMode)
 		return types.DataPlaneCapabilities{
-			RetrieverReady: true, ServerVersion: "16.4", HasVector: true, HasPGSearch: true, SchemaVersion: 3,
+			RetrieverReady: true, ServerVersion: "16.4", HasVector: true, BM25Dialect: "pg_search",
+			HasBM25Index: true, SchemaVersion: dataPlaneSchemaVersion,
 		}, nil
 	}
 	require.NoError(t, m.Bind(ctx, 10000, cfg, "owner"))
@@ -479,7 +406,7 @@ func TestManagerBindRejectsUnsafeTargets(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidConfig)
 
 	// An allow-listed host is still refused when it already holds
-	// control-plane tables: both migration chains share schema_migrations.
+	// control-plane tables: a workspace must never point at the control database.
 	detectControlPlaneTables = func(context.Context, types.ConnectionConfig) (bool, error) {
 		return true, nil
 	}
@@ -505,4 +432,76 @@ func TestManagerBindRejectsUnsafeTargets(t *testing.T) {
 	var count int64
 	require.NoError(t, control.Model(&types.TenantDataStore{}).Count(&count).Error)
 	require.Zero(t, count, "a rejected target must not persist a store row")
+}
+
+// TestManagerUpgrade pins the startup upgrade path: a failed migration keeps
+// the plane on its last known capabilities with a visible upgrade error, and a
+// later successful run records the new schema and clears the error.
+func TestManagerUpgrade(t *testing.T) {
+	m, _, control := setupBarrierTest(t)
+	ctx := context.Background()
+	require.NoError(t, control.Create(&types.Tenant{
+		ID: 10000, Name: "t", KnowledgeDataPlaneMode: types.KnowledgeDataPlaneDedicated,
+	}).Error)
+	require.NoError(t, control.Create(&types.Tenant{ID: 20000, Name: "shared"}).Error)
+	old := types.DataPlaneCapabilities{
+		RetrieverReady: true, HasVector: true, BM25Dialect: "pg_textsearch",
+		HasBM25Index: true, SchemaVersion: dataPlaneSchemaVersion - 1,
+	}
+	require.NoError(t, control.Create(&types.TenantDataStore{
+		TenantID: 10000, Status: types.DataStoreActive, Capabilities: old,
+		ConnectionConfig: types.ConnectionConfig{Host: "db", Username: "u", Database: "d"},
+	}).Error)
+
+	_, err := m.Upgrade(ctx, 20000)
+	require.ErrorIs(t, err, ErrNotDedicated)
+
+	oldMigrate, oldProbe := runDataPlaneMigrations, probeDataPlaneCapabilities
+	t.Cleanup(func() {
+		runDataPlaneMigrations = oldMigrate
+		probeDataPlaneCapabilities = oldProbe
+	})
+	runDataPlaneMigrations = func(string) error { return errors.New("migrate failed: secret detail") }
+	_, err = m.Upgrade(ctx, 10000)
+	require.ErrorContains(t, err, "migrate failed")
+
+	var store types.TenantDataStore
+	require.NoError(t, control.Where("tenant_id = ?", 10000).First(&store).Error)
+	require.Equal(t, types.DataStoreActive, store.Status, "a failed upgrade keeps serving the old schema")
+	require.Equal(t, old.SchemaVersion, store.Capabilities.SchemaVersion)
+	require.NotEmpty(t, store.Capabilities.UpgradeError)
+	require.NotContains(t, store.Capabilities.UpgradeError, "secret detail", "driver text stays in the logs")
+
+	runDataPlaneMigrations = func(string) error { return nil }
+	probeDataPlaneCapabilities = func(context.Context, types.ConnectionConfig) (types.DataPlaneCapabilities, error) {
+		caps := old
+		caps.SchemaVersion = dataPlaneSchemaVersion
+		return caps, nil
+	}
+	m.UpgradeAll(ctx)
+	require.NoError(t, control.Where("tenant_id = ?", 10000).First(&store).Error)
+	require.Equal(t, dataPlaneSchemaVersion, store.Capabilities.SchemaVersion)
+	require.Empty(t, store.Capabilities.UpgradeError)
+}
+
+func TestManagerBindRequiresCurrentSchema(t *testing.T) {
+	m, _, control := setupBarrierTest(t)
+	ctx := context.Background()
+	require.NoError(t, control.Create(&types.Tenant{
+		ID: 10000, Name: "t", KnowledgeDataPlaneMode: types.KnowledgeDataPlaneDedicated,
+	}).Error)
+	oldMigrate, oldProbe := runDataPlaneMigrations, probeDataPlaneCapabilities
+	t.Cleanup(func() {
+		runDataPlaneMigrations = oldMigrate
+		probeDataPlaneCapabilities = oldProbe
+	})
+	runDataPlaneMigrations = func(string) error { return nil }
+	probeDataPlaneCapabilities = func(context.Context, types.ConnectionConfig) (types.DataPlaneCapabilities, error) {
+		return types.DataPlaneCapabilities{SchemaVersion: dataPlaneSchemaVersion, SchemaDirty: true}, nil
+	}
+	err := m.Bind(ctx, 10000, types.ConnectionConfig{Host: "db", Username: "u", Database: "d"}, "owner")
+	require.ErrorContains(t, err, "dirty=true")
+	var count int64
+	require.NoError(t, control.Model(&types.TenantDataStore{}).Count(&count).Error)
+	require.Zero(t, count)
 }

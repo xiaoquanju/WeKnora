@@ -6,48 +6,39 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // TenantDataStoreStatus is the lifecycle state of a dedicated knowledge data plane.
 type TenantDataStoreStatus string
 
+// A store row exists only once a dedicated plane has been bound successfully,
+// so there is no "preparing" or "failed" state: an unbound workspace simply has
+// no row, and a failed upgrade is recorded in Capabilities.UpgradeError.
 const (
-	// DataStorePreparing means the target PostgreSQL is being probed/migrated.
-	DataStorePreparing TenantDataStoreStatus = "preparing"
-	// DataStoreActive means the data plane is ready to serve knowledge traffic.
+	// DataStoreActive means the data plane is serving knowledge traffic.
 	DataStoreActive TenantDataStoreStatus = "active"
-	// DataStoreFailed means the last probe or migration failed.
-	DataStoreFailed TenantDataStoreStatus = "failed"
-	// DataStoreDisabled means the data plane was intentionally turned off.
+	// DataStoreDisabled means the data plane was turned off (by an operator,
+	// or because the workspace was deleted). Its data is kept.
 	DataStoreDisabled TenantDataStoreStatus = "disabled"
 )
 
-// IsValid reports whether s is a supported lifecycle status.
-func (s TenantDataStoreStatus) IsValid() bool {
-	switch s {
-	case DataStorePreparing, DataStoreActive, DataStoreFailed, DataStoreDisabled:
-		return true
-	default:
-		return false
-	}
-}
-
-// DataPlaneCapabilities records what the dedicated PostgreSQL can actually do.
-// It is populated by the probe run before a tenant is marked dedicated.
+// DataPlaneCapabilities records what a dedicated PostgreSQL can do, as probed
+// after its migrations ran.
 type DataPlaneCapabilities struct {
+	// RetrieverReady = HasVector && BM25 dialect present && HasBM25Index &&
+	// schema current and clean.
 	RetrieverReady bool   `json:"retriever_ready,omitempty"`
 	ServerVersion  string `json:"server_version,omitempty"`
 	HasVector      bool   `json:"has_vector,omitempty"`
-	// HasPGSearch keeps its JSON name for frontend compatibility, but means
-	// "has any BM25 dialect" (pg_search or pg_textsearch).
-	HasPGSearch        bool   `json:"has_pg_search,omitempty"`
-	HasTextSearch      bool   `json:"has_text_search,omitempty"`
-	HasBM25Index       bool   `json:"has_bm25_index,omitempty"`
-	BM25Dialect        string `json:"bm25_dialect,omitempty"`
-	BM25DialectVersion string `json:"bm25_dialect_version,omitempty"`
-	SchemaVersion      uint   `json:"schema_version,omitempty"`
+	// BM25Dialect is "pg_search" (ParadeDB) or "pg_textsearch"; empty when
+	// neither extension is installed.
+	BM25Dialect   string `json:"bm25_dialect,omitempty"`
+	HasBM25Index  bool   `json:"has_bm25_index,omitempty"`
+	SchemaVersion uint   `json:"schema_version,omitempty"`
+	SchemaDirty   bool   `json:"schema_dirty,omitempty"`
+	// UpgradeError is set when the last schema upgrade failed. It is a fixed
+	// message; the underlying error only goes to the server log.
+	UpgradeError string `json:"upgrade_error,omitempty"`
 }
 
 // Value implements driver.Valuer.
@@ -86,22 +77,10 @@ type TenantDataStore struct {
 	UpdatedBy        string                `json:"updated_by,omitempty" gorm:"type:varchar(36)"`
 	CreatedAt        time.Time             `json:"created_at"`
 	UpdatedAt        time.Time             `json:"updated_at"`
-	DeletedAt        gorm.DeletedAt        `json:"deleted_at" gorm:"index"`
 }
 
 // TableName returns the table name for TenantDataStore.
 func (TenantDataStore) TableName() string { return "tenant_data_stores" }
-
-// IsUsable reports whether traffic may be routed to this data plane.
-func (s *TenantDataStore) IsUsable() bool {
-	return s != nil && s.Status == DataStoreActive
-}
-
-// Masked returns a copy safe to expose through management APIs.
-func (s TenantDataStore) Masked() TenantDataStore {
-	s.ConnectionConfig = s.ConnectionConfig.MaskSensitiveFields()
-	return s
-}
 
 // WithDataPlaneIDGuard marks ctx as serving an external caller. Routable IDs
 // such a caller supplies may only open another tenant's dedicated plane after

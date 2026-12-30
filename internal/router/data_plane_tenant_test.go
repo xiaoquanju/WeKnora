@@ -48,7 +48,7 @@ func setupDataPlaneTenantRoutes(
 	api := r.Group("/api/v1", g.apiKeyAuthorizer.Middleware())
 	router := dataplane.NewRouter(control, dataplane.Options{})
 	t.Cleanup(router.Close)
-	RegisterTenantDataPlaneRoutes(api, NewDataPlaneTenantHandlers(control, router), g)
+	RegisterTenantDataPlaneRoutes(api, NewDataPlaneTenantHandlers(dataplane.NewManager(control, router)), g)
 	return r, g, control
 }
 
@@ -92,7 +92,7 @@ func TestTenantDataPlaneRoutesConfigureGuards(t *testing.T) {
 
 	shared, _, _ := setupDataPlaneTenantRoutes(t, types.TenantRoleAdmin, 10000)
 	rec := doDataPlaneTenantRequest(shared, http.MethodPut, "/api/v1/tenants/10000/data-plane", validConfig)
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "does not use a dedicated data plane")
 
 	dedicated, _, control := setupDataPlaneTenantRoutes(t, types.TenantRoleAdmin, 10001)

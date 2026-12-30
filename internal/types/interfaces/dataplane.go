@@ -14,6 +14,14 @@ import (
 // existence is not disclosed.
 var ErrDataPlaneTenantNotReachable = errors.New("dataplane: tenant is not reachable by the caller")
 
+// ErrDataPlaneNotConfigured means a dedicated tenant has not bound its
+// PostgreSQL yet. Such a plane can hold no rows, so platform-wide scans skip it.
+var ErrDataPlaneNotConfigured = errors.New("dataplane: dedicated data plane has no connection config")
+
+// ErrDataPlaneDisabled means an operator disabled the dedicated plane. Scans
+// skip it; requests for that tenant fail closed.
+var ErrDataPlaneDisabled = errors.New("dataplane: dedicated data plane is disabled")
+
 // DataPlaneRouter resolves the database handle that owns a tenant's knowledge
 // data. Interface lives here so repositories can depend on the abstraction
 // without importing the data plane implementation (which owns migration and

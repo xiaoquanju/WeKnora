@@ -12,9 +12,5 @@ CREATE TABLE IF NOT EXISTS tenant_data_stores (
     created_by        VARCHAR(36),
     updated_by        VARCHAR(36),
     created_at        DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    deleted_at        DATETIME
+    updated_at        DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_tenant_data_stores_deleted_at
-    ON tenant_data_stores (deleted_at);

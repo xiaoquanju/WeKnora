@@ -24,6 +24,20 @@
         <t-textarea v-model="form.description" :placeholder="$t('tenant.create.descriptionPlaceholder')"
           :maxlength="512" :autosize="{ minRows: 3, maxRows: 5 }" />
       </t-form-item>
+      <!-- 存储模式在创建时确定，之后不能修改；默认共享。 -->
+      <t-form-item :label="$t('auth.dataPlaneMode')" name="knowledge_data_plane_mode">
+        <div class="create-tenant-mode">
+          <t-radio-group v-model="form.knowledge_data_plane_mode" variant="default-filled">
+            <t-radio-button value="shared">{{ $t('auth.dataPlaneShared') }}</t-radio-button>
+            <t-radio-button value="dedicated">{{ $t('auth.dataPlaneDedicated') }}</t-radio-button>
+          </t-radio-group>
+          <p class="create-tenant-mode-hint">
+            {{ form.knowledge_data_plane_mode === 'dedicated'
+              ? $t('auth.dataPlaneDedicatedHint')
+              : $t('auth.dataPlaneSharedHint') }}
+          </p>
+        </div>
+      </t-form-item>
     </t-form>
   </t-dialog>
 </template>
@@ -32,7 +46,7 @@
 import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MessagePlugin, type FormInstanceFunctions, type FormRule } from 'tdesign-vue-next'
-import { createTenant, type TenantInfo } from '@/api/tenant'
+import { createTenant, type KnowledgeDataPlaneMode, type TenantInfo } from '@/api/tenant'
 
 const props = defineProps<{
   visible: boolean
@@ -49,9 +63,10 @@ const { t } = useI18n()
 const formRef = ref<FormInstanceFunctions | null>(null)
 const submitting = ref(false)
 
-const form = reactive({
+const form = reactive<{ name: string; description: string; knowledge_data_plane_mode: KnowledgeDataPlaneMode }>({
   name: '',
   description: '',
+  knowledge_data_plane_mode: 'shared',
 })
 
 // Trim-aware required check：t-input 的 required 不会去空白，全空格也算
@@ -73,6 +88,7 @@ watch(
     if (open) {
       form.name = ''
       form.description = ''
+      form.knowledge_data_plane_mode = 'shared'
       requestAnimationFrame(() => formRef.value?.clearValidate?.())
     }
   },
@@ -98,6 +114,7 @@ const handleSubmit = async () => {
     const response = await createTenant({
       name: form.name.trim(),
       description: form.description.trim() || undefined,
+      knowledge_data_plane_mode: form.knowledge_data_plane_mode,
     })
     if (!response.success || !response.data) {
       MessagePlugin.error(response.message || t('tenant.create.failed'))
@@ -136,6 +153,13 @@ const handleSubmit = async () => {
   font-size: var(--app-text-md);
   line-height: 1.55;
   color: var(--td-text-color-secondary);
+}
+
+.create-tenant-mode-hint {
+  margin: 6px 0 0;
+  font-size: var(--app-text-sm);
+  line-height: 1.5;
+  color: var(--td-text-color-placeholder);
 }
 
 .create-tenant-form {

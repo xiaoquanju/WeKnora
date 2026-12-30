@@ -64,9 +64,9 @@ func TestCreateRetrieveEngineForKBSharedTenantKeepsLegacyPath(t *testing.T) {
 	require.ErrorIs(t, err, ErrTenantInfoMissing)
 }
 
-func TestCreateRetrieveEngineForKBExplicitStoreSkipsResolver(t *testing.T) {
+func TestCreateRetrieveEngineForKBExplicitStoreChecksOwnershipFirst(t *testing.T) {
 	withDataPlaneResolver(t, func(context.Context, uint64) (*CompositeRetrieveEngine, error) {
-		t.Fatal("resolver must not run for a KB with an explicit vector_store_id")
+		t.Fatal("resolver must not run before the store binding is verified")
 		return nil, nil
 	})
 	storeID := "store-1"
@@ -80,4 +80,41 @@ func TestNewCompositeRetrieveEngineForServiceRejectsEmptyEngine(t *testing.T) {
 	require.Error(t, err)
 	_, err = NewCompositeRetrieveEngineForService(&fakeEngine{engineType: types.PostgresRetrieverEngineType})
 	require.Error(t, err)
+}
+
+// A KB bound to a Postgres store that uses the server's own database must
+// follow a dedicated workspace onto its plane: the "server database" of an
+// isolated workspace is its own PostgreSQL, not the shared control plane. An
+// external store (Elasticsearch, Qdrant, ...) keeps its own endpoint.
+func TestStoreBoundServerDatabaseFollowsDedicatedPlane(t *testing.T) {
+	planeEngine, err := NewCompositeRetrieveEngineForService(&fakeEngine{
+		engineType: types.PostgresRetrieverEngineType,
+		support:    []types.RetrieverType{types.KeywordsRetrieverType, types.VectorRetrieverType},
+	})
+	require.NoError(t, err)
+	withDataPlaneResolver(t, func(context.Context, uint64) (*CompositeRetrieveEngine, error) {
+		return planeEngine, nil
+	})
+
+	sharedPG := &fakeEngine{
+		engineType: types.PostgresRetrieverEngineType,
+		support:    []types.RetrieverType{types.KeywordsRetrieverType, types.VectorRetrieverType},
+	}
+	es := &fakeEngine{
+		engineType: types.ElasticsearchRetrieverEngineType,
+		support:    []types.RetrieverType{types.KeywordsRetrieverType, types.VectorRetrieverType},
+	}
+	registry := registryWithStores(t, map[string]*fakeEngine{"pg": sharedPG, "es": es}, nil)
+	ownership := &fakeOwnership{owned: map[string]uint64{"pg": 10000, "es": 10000}}
+
+	pgID := "pg"
+	got, err := CreateRetrieveEngineForKB(context.Background(), registry, ownership, 10000, &pgID)
+	require.NoError(t, err)
+	require.Same(t, planeEngine, got)
+
+	esID := "es"
+	got, err = CreateRetrieveEngineForKB(context.Background(), registry, ownership, 10000, &esID)
+	require.NoError(t, err)
+	require.NotSame(t, planeEngine, got)
+	require.Same(t, es, got.engineInfos[0].retrieveEngine)
 }

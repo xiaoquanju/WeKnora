@@ -57,7 +57,9 @@ func (s *DocumentProgressService) StartWiki(
 	}
 	result := &DocumentWikiStartResult{Requested: request.Count}
 	// Bound candidate scans even when many older rows already have a trigger.
-	docs, err := s.documents(ctx, DocumentProgressFilter{
+	// Documents on an unreachable dedicated plane are skipped (and logged by
+	// documents); they cannot be re-armed until the plane is back anyway.
+	docs, _, err := s.documents(ctx, DocumentProgressFilter{
 		KnowledgeBaseID: request.KnowledgeBaseID, Search: request.Search, Status: "all",
 	}, request.KnowledgeID)
 	if err != nil {

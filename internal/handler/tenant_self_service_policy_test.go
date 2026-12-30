@@ -133,18 +133,19 @@ func TestCreateTenantAllowsSelfServiceDedicatedMode(t *testing.T) {
 	}
 }
 
-func TestCreateTenantUsesAccountDefaultDataPlaneMode(t *testing.T) {
-	dedicated := types.KnowledgeDataPlaneDedicated
+// The mode is chosen per workspace at creation; an omitted mode is shared and
+// nothing is inherited from the account or from other workspaces.
+func TestCreateTenantDataPlaneModeIsPerWorkspace(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		body     string
 		expected types.KnowledgeDataPlaneMode
 	}{
-		{name: "inherits account default", body: `{"name":"inherited"}`, expected: dedicated},
+		{name: "omitted mode is shared", body: `{"name":"plain"}`, expected: types.KnowledgeDataPlaneShared},
 		{
-			name:     "explicit request overrides default",
-			body:     `{"name":"explicit","knowledge_data_plane_mode":"shared"}`,
-			expected: types.KnowledgeDataPlaneShared,
+			name:     "explicit dedicated",
+			body:     `{"name":"isolated","knowledge_data_plane_mode":"dedicated"}`,
+			expected: types.KnowledgeDataPlaneDedicated,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,9 +154,8 @@ func TestCreateTenantUsesAccountDefaultDataPlaneMode(t *testing.T) {
 			h := &TenantHandler{
 				service: tenants,
 				userService: &tenantPolicyUserService{user: &types.User{
-					ID:          "regular-user",
-					TenantID:    1,
-					Preferences: types.UserPreferences{DefaultKnowledgeDataPlaneMode: &dedicated},
+					ID:       "regular-user",
+					TenantID: 1,
 				}},
 				config:           &config.Config{Tenant: &config.TenantConfig{}},
 				systemSettingSvc: &tenantPolicySettingService{enabled: true},

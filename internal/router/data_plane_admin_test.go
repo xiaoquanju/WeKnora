@@ -33,7 +33,9 @@ func setupDataPlaneAdminRoutes(t *testing.T, admin bool) *gin.Engine {
 		ctx := context.WithValue(c.Request.Context(), types.SystemAdminContextKey, admin)
 		c.Request = c.Request.WithContext(ctx)
 	})
-	handlers := NewDataPlaneAdminHandlers(control, dataplane.NewRouter(control, dataplane.Options{}))
+	planes := dataplane.NewRouter(control, dataplane.Options{})
+	t.Cleanup(planes.Close)
+	handlers := NewDataPlaneAdminHandlers(dataplane.NewManager(control, planes))
 	RegisterSystemAdminRoutes(r.Group("/api/v1"), &handler.SystemHandler{}, nil, handlers,
 		&rbacGuards{cfg: &config.Config{}})
 	return r
@@ -107,7 +109,7 @@ func TestDataPlaneAdminMapsSentinelErrors(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/admin/tenants/99999/data-plane", nil)
 	r.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusNotFound, rec.Code)
-	require.Contains(t, rec.Body.String(), "tenant not found")
+	require.Contains(t, rec.Body.String(), "workspace not found")
 
 	// A shared tenant has no dedicated plane at all, so the lifecycle action is
 	// refused by the mode guard instead of leaking a driver error.
@@ -117,6 +119,6 @@ func TestDataPlaneAdminMapsSentinelErrors(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusConflict, rec.Code)
-	require.Contains(t, rec.Body.String(), "tenant does not use a dedicated data plane")
+	require.Contains(t, rec.Body.String(), "workspace does not use a dedicated data plane")
 	require.NotContains(t, rec.Body.String(), "sql")
 }

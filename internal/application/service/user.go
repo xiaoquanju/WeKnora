@@ -210,11 +210,6 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 	}
 	if createdTenant != nil {
 		user.TenantID = createdTenant.ID
-		// Remember the registration choice as this account's default for
-		// workspaces created later. Tenantless (invitation) registration has
-		// no mode choice and keeps the empty preference, i.e. platform default.
-		mode := dataPlaneMode
-		user.Preferences.DefaultKnowledgeDataPlaneMode = &mode
 	}
 
 	if shouldPromoteBootstrapSystemAdmin(ctx, s.userRepo, req.Email) {
@@ -438,10 +433,11 @@ func (s *userService) buildMembershipsForUser(
 			continue
 		}
 		name := ""
+		var mode types.KnowledgeDataPlaneMode
 		if activeTenant != nil && m.TenantID == activeTenant.ID {
-			name = activeTenant.Name
+			name, mode = activeTenant.Name, activeTenant.KnowledgeDataPlaneMode
 		} else if t, ok := tenantByID[m.TenantID]; ok && t != nil {
-			name = t.Name
+			name, mode = t.Name, t.KnowledgeDataPlaneMode
 		}
 		// Drop memberships whose tenant row is gone (deleted tenant or
 		// stale tenant_members left over from before cascade delete).
@@ -449,9 +445,10 @@ func (s *userService) buildMembershipsForUser(
 			continue
 		}
 		out = append(out, types.Membership{
-			TenantID:   m.TenantID,
-			TenantName: name,
-			Role:       m.Role,
+			TenantID:               m.TenantID,
+			TenantName:             name,
+			Role:                   m.Role,
+			KnowledgeDataPlaneMode: mode.Normalize(),
 		})
 	}
 	return out
@@ -758,20 +755,6 @@ func (s *userService) UpdateUserPreferences(
 		} else {
 			v := *patch.LastActiveTenantID
 			merged.LastActiveTenantID = &v
-		}
-	}
-	if patch.DefaultKnowledgeDataPlaneMode != nil {
-		mode := *patch.DefaultKnowledgeDataPlaneMode
-		switch {
-		case mode == "":
-			// Empty string clears the preference; workspace creation then
-			// falls back to the platform default (shared).
-			merged.DefaultKnowledgeDataPlaneMode = nil
-		case mode.IsValid():
-			normalized := mode.Normalize()
-			merged.DefaultKnowledgeDataPlaneMode = &normalized
-		default:
-			return types.UserPreferences{}, fmt.Errorf("invalid default knowledge data plane mode %q", mode)
 		}
 	}
 	if patch.Gallery != nil {

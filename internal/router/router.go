@@ -36,6 +36,7 @@ type RouterParams struct {
 	Config                       *config.Config
 	ControlDB                    *gorm.DB
 	DataPlaneRouter              dataplane.Router
+	DataPlaneManager             *dataplane.Manager
 	FileService                  interfaces.FileService
 	UserService                  interfaces.UserService
 	KBService                    interfaces.KnowledgeBaseService
@@ -269,7 +270,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 
 		RegisterAuthRoutes(v1, params.AuthHandler, rbacGuards, params.RedisClient, params.ResourceCleaner)
 		RegisterTenantRoutes(v1, params.TenantHandler, params.TenantMemberHandler, params.TenantInvitationHandler, params.AuditLogHandler, rbacGuards)
-		RegisterTenantDataPlaneRoutes(v1, NewDataPlaneTenantHandlers(params.ControlDB, params.DataPlaneRouter), rbacGuards)
+		RegisterTenantDataPlaneRoutes(v1, NewDataPlaneTenantHandlers(params.DataPlaneManager), rbacGuards)
 		RegisterMyInvitationRoutes(v1, params.TenantInvitationHandler)
 		RegisterKnowledgeBaseRoutes(v1, params.KBHandler, rbacGuards)
 		RegisterImageAttrRoutes(v1, params.KBHandler, rbacGuards)
@@ -325,7 +326,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 		params.SystemHandler.BindDeploymentCapabilities(deploymentCapabilitiesFromRouter(params))
 		RegisterSystemRoutes(v1, params.SystemHandler, rbacGuards)
 		RegisterSystemAdminRoutes(v1, params.SystemHandler, params.AuditLogHandler,
-			NewDataPlaneAdminHandlers(params.ControlDB, params.DataPlaneRouter), rbacGuards)
+			NewDataPlaneAdminHandlers(params.DataPlaneManager), rbacGuards)
 		RegisterMCPServiceRoutes(v1, params.MCPServiceHandler, params.MCPCredentialsHandler, params.MCPOAuthHandler, rbacGuards)
 		RegisterWebSearchRoutes(v1, params.WebSearchHandler, rbacGuards)
 		RegisterWebSearchProviderRoutes(v1, params.WebSearchProviderHandler, params.WebSearchCredentialsHandler, rbacGuards)

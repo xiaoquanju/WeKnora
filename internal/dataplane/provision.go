@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"gorm.io/gorm"
@@ -26,31 +26,27 @@ type StatusView struct {
 	ConnectionConfig types.ConnectionConfig       `json:"connection_config,omitempty"`
 }
 
-// Manager owns the provisioning lifecycle of dedicated data planes.
+// Manager owns the lifecycle of dedicated data planes: bind (the one-time
+// connection of a workspace created as dedicated), upgrade, probe, disable,
+// enable and retire. The mode itself is fixed when the workspace is created;
+// nothing here moves data between planes.
 type Manager struct {
 	control *gorm.DB
 	router  Router
-	// settle is how long Provision waits, after closing the tenant's plane,
-	// for every replica's cached "shared" decision to expire. It is the mode
-	// cache TTL plus a margin; tests shorten it.
-	settle time.Duration
 }
 
 // NewManager builds a data plane manager over the control-plane database.
 func NewManager(control *gorm.DB, r Router) *Manager {
-	ttl := modeCacheTTL
-	if concrete, ok := r.(*router); ok {
-		ttl = concrete.modeTTL
-	}
-	return &Manager{control: control, router: r, settle: ttl + 2*time.Second}
+	return &Manager{control: control, router: r}
 }
 
-// knowledgePlaneTables are the control-plane tables that hold a shared
-// tenant's knowledge-plane rows. A tenant may only switch to a dedicated
-// plane while all of them are empty for it: there is no data move.
+// knowledgePlaneTables are the control-plane tables that would hold a shared
+// tenant's knowledge-plane rows. Bind refuses a tenant that already has rows
+// in any of them: they would be stranded on the control plane.
 var knowledgePlaneTables = []string{
 	"knowledges", "chunks", "chunk_images", "chunk_revisions", "knowledge_tags",
 	"wiki_pages", "wiki_folders", "wiki_page_revisions", "wiki_page_issues",
+	"graph_nodes",
 }
 
 // controlPlaneRows returns the first knowledge-plane table that still holds
@@ -100,92 +96,6 @@ func (m *Manager) Status(ctx context.Context, tenantID uint64) (*StatusView, err
 	return view, nil
 }
 
-// Provision binds a dedicated PostgreSQL to a tenant. Per the greenfield
-// design this must happen before any knowledge-plane data exists for the
-// tenant: there is no runtime data move between planes.
-//
-// The switch is two-phase so no replica can strand rows on the control plane:
-//
-//  1. record the store as preparing — every router now refuses the tenant's
-//     knowledge plane (ErrProvisioning) once its cached mode expires;
-//  2. wait out the mode cache TTL, so no replica still routes the tenant to
-//     the control plane from a stale "shared" decision;
-//  3. re-check that the control plane holds none of the tenant's rows, then
-//     flip mode and status in one transaction.
-//
-// Any failure records the store as failed, which reopens the tenant on the
-// shared plane.
-func (m *Manager) Provision(
-	ctx context.Context, tenantID uint64, cfg types.ConnectionConfig, actor string,
-) error {
-	return m.provision(ctx, tenantID, cfg, actor, m.settle)
-}
-
-func (m *Manager) provision(
-	ctx context.Context, tenantID uint64, cfg types.ConnectionConfig, actor string, settle time.Duration,
-) error {
-	var tenant types.Tenant
-	if err := m.control.WithContext(ctx).Select("id", "knowledge_data_plane_mode").
-		Where("id = ?", tenantID).First(&tenant).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrTenantNotFound
-		}
-		return err
-	}
-	if tenant.KnowledgeDataPlaneMode.Normalize() == types.KnowledgeDataPlaneDedicated {
-		return fmt.Errorf("dataplane: tenant %d is already dedicated (runtime switch is unsupported)", tenantID)
-	}
-	if err := m.requireEmptyControlPlane(ctx, m.control, tenantID); err != nil {
-		return err
-	}
-	// Validate before the tenant's plane is closed: a rejected connection must
-	// not leave a store row behind or interrupt the shared plane at all.
-	if err := validateTarget(ctx, cfg); err != nil {
-		return err
-	}
-
-	now := time.Now().UTC()
-	store := types.TenantDataStore{
-		TenantID:         tenantID,
-		Status:           types.DataStorePreparing,
-		ConnectionConfig: cfg,
-		CreatedBy:        actor,
-		UpdatedBy:        actor,
-		LastCheckedAt:    &now,
-	}
-	if err := m.control.WithContext(ctx).Save(&store).Error; err != nil {
-		return fmt.Errorf("record preparing data plane: %w", err)
-	}
-	m.router.Invalidate(tenantID)
-	// From here on the state machine must reach active or failed: a caller
-	// that disconnects must not leave the tenant closed in "preparing".
-	ctx = context.WithoutCancel(ctx)
-
-	if settle > 0 {
-		time.Sleep(settle)
-	}
-	if err := m.probeAndActivate(ctx, tenantID, cfg, actor); err != nil {
-		// Only a row this switch still owns may be marked failed. A concurrent
-		// Provision that already activated the plane keeps its status and its
-		// connection config.
-		res := m.control.WithContext(ctx).Model(&types.TenantDataStore{}).
-			Where("tenant_id = ? AND status = ?", tenantID, types.DataStorePreparing).
-			Updates(map[string]interface{}{
-				"status":     types.DataStoreFailed,
-				"updated_by": actor,
-			})
-		if res.Error != nil {
-			// The row stays "preparing" and keeps the tenant's knowledge plane
-			// closed until an operator intervenes; say so instead of hiding it.
-			logger.Errorf(ctx, "dataplane: record failed data store of tenant %d: %v", tenantID, res.Error)
-		}
-		m.router.Invalidate(tenantID)
-		return err
-	}
-	m.router.Invalidate(tenantID)
-	return nil
-}
-
 // requireEmptyControlPlane fails when the control plane still holds any of
 // the tenant's knowledge-plane rows.
 func (m *Manager) requireEmptyControlPlane(ctx context.Context, db *gorm.DB, tenantID uint64) error {
@@ -196,78 +106,22 @@ func (m *Manager) requireEmptyControlPlane(ctx context.Context, db *gorm.DB, ten
 	if n > 0 {
 		if table == "knowledges" {
 			return fmt.Errorf(
-				"dataplane: tenant %d already has %d knowledge rows; provision at tenant creation",
+				"dataplane: tenant %d already has %d knowledge rows on the control plane",
 				tenantID, n,
 			)
 		}
 		return fmt.Errorf(
-			"dataplane: tenant %d already has %d %s rows; provision at tenant creation",
+			"dataplane: tenant %d already has %d %s rows on the control plane",
 			tenantID, n, table,
 		)
 	}
 	return nil
 }
 
-func (m *Manager) probeAndActivate(
-	ctx context.Context, tenantID uint64, cfg types.ConnectionConfig, actor string,
-) error {
-	migrateURL, err := MigrateURL(cfg)
-	if err != nil {
-		return err
-	}
-	if err := runDataPlaneMigrations(migrateURL); err != nil {
-		return fmt.Errorf("migrate dedicated data plane: %w", err)
-	}
-	// Probe after migrations: the vector/pg_search extensions and retriever
-	// schema only exist once the data plane group has been applied.
-	caps, err := probeDataPlaneCapabilities(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("probe dedicated data plane: %w", err)
-	}
-
-	return m.control.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// The plane has been closed for a full cache TTL, so this is the
-		// authoritative check: a row written before the barrier is caught
-		// here instead of being stranded once the tenant reads elsewhere.
-		if err := m.requireEmptyControlPlane(ctx, tx, tenantID); err != nil {
-			return err
-		}
-		// Compare-and-set: a concurrent Provision of the same tenant loses.
-		res := tx.Model(&types.Tenant{}).
-			Where("id = ? AND knowledge_data_plane_mode <> ?", tenantID, types.KnowledgeDataPlaneDedicated).
-			Update("knowledge_data_plane_mode", types.KnowledgeDataPlaneDedicated)
-		if res.Error != nil {
-			return fmt.Errorf("mark tenant dedicated: %w", res.Error)
-		}
-		if res.RowsAffected == 0 {
-			return fmt.Errorf("dataplane: tenant %d was switched concurrently", tenantID)
-		}
-		now := time.Now().UTC()
-		// Column-level, and only while this switch still owns the row: a
-		// concurrent lifecycle action must not be overwritten by a stale
-		// in-memory snapshot of the whole store.
-		storeRes := tx.Model(&types.TenantDataStore{}).
-			Where("tenant_id = ? AND status = ?", tenantID, types.DataStorePreparing).
-			Updates(map[string]interface{}{
-				"status":          types.DataStoreActive,
-				"capabilities":    caps,
-				"last_checked_at": &now,
-				"updated_by":      actor,
-			})
-		if storeRes.Error != nil {
-			return fmt.Errorf("activate dedicated data plane: %w", storeRes.Error)
-		}
-		if storeRes.RowsAffected == 0 {
-			return fmt.Errorf("dataplane: data plane of tenant %d is no longer preparing", tenantID)
-		}
-		return nil
-	})
-}
-
 // Indirection for the external PostgreSQL work so unit tests can exercise the
 // control-plane state machine without a live data plane.
 var (
-	runDataPlaneMigrations     = database.RunDataPlaneMigrations
+	runDataPlaneMigrations     = migrateDataPlane
 	probeDataPlaneCapabilities = Capabilities
 	detectControlPlaneTables   = ControlPlaneTablesPresent
 	checkBM25Prerequisites     = BM25Prerequisites
@@ -362,6 +216,9 @@ func (m *Manager) Bind(
 	if err != nil {
 		return fmt.Errorf("probe dedicated data plane: %w", err)
 	}
+	if err := requireCurrentSchema(caps); err != nil {
+		return err
+	}
 
 	now := time.Now().UTC()
 	store := types.TenantDataStore{
@@ -427,11 +284,8 @@ func (m *Manager) Reprobe(ctx context.Context, tenantID uint64) (*StatusView, er
 	if err := m.requireDedicatedTenant(ctx, tenantID); err != nil {
 		return nil, err
 	}
-	var store types.TenantDataStore
-	if err := m.control.WithContext(ctx).Where("tenant_id = ?", tenantID).First(&store).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrStoreMissing
-		}
+	store, err := m.readStore(ctx, tenantID)
+	if err != nil {
 		return nil, err
 	}
 	caps, err := Capabilities(ctx, store.ConnectionConfig)
@@ -472,22 +326,24 @@ func (m *Manager) Disable(ctx context.Context, tenantID uint64) error {
 	return nil
 }
 
-// Enable re-activates a previously disabled data plane after a successful probe.
+// Enable re-activates a disabled data plane. The schema is brought up to date
+// first, so a plane that was offline across a release cannot come back on an
+// old schema.
 func (m *Manager) Enable(ctx context.Context, tenantID uint64) error {
 	if err := m.requireDedicatedTenant(ctx, tenantID); err != nil {
 		return err
 	}
-	var store types.TenantDataStore
-	if err := m.control.WithContext(ctx).Where("tenant_id = ?", tenantID).First(&store).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrStoreMissing
-		}
+	store, err := m.readStore(ctx, tenantID)
+	if err != nil {
 		return err
 	}
-	caps, err := Capabilities(ctx, store.ConnectionConfig)
+	caps, err := m.migrateAndProbe(context.WithoutCancel(ctx), store.ConnectionConfig)
 	if err != nil {
 		m.router.Invalidate(tenantID)
-		return fmt.Errorf("probe dedicated data plane: %w", err)
+		return err
+	}
+	if err := requireCurrentSchema(caps); err != nil {
+		return err
 	}
 	now := time.Now().UTC()
 	result := m.control.WithContext(ctx).Model(&types.TenantDataStore{}).
@@ -504,5 +360,116 @@ func (m *Manager) Enable(ctx context.Context, tenantID uint64) error {
 		return ErrStoreMissing
 	}
 	m.router.Invalidate(tenantID)
+	return nil
+}
+
+// Upgrade applies pending data plane migrations to an already bound plane and
+// refreshes its capabilities. Data plane migrations only append (see
+// migrations/dataplane), so a release that adds one reaches existing planes
+// through here: at startup (UpgradeAll), on Enable, and from the admin API.
+//
+// A failed upgrade does not change the store status: the plane keeps serving
+// what its current schema supports, and the failure is recorded in the
+// capabilities (upgrade_error) for the admin view. The raw error, which may
+// carry host names, only goes to the log.
+func (m *Manager) Upgrade(ctx context.Context, tenantID uint64) (*StatusView, error) {
+	if err := m.requireDedicatedTenant(ctx, tenantID); err != nil {
+		return nil, err
+	}
+	store, err := m.readStore(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	opCtx := context.WithoutCancel(ctx)
+	caps, upgradeErr := m.migrateAndProbe(opCtx, store.ConnectionConfig)
+	if upgradeErr != nil {
+		logger.Errorf(opCtx, "dataplane: upgrade data plane of tenant %d: %v", tenantID, upgradeErr)
+		caps = store.Capabilities
+		caps.UpgradeError = "schema upgrade failed; see server logs"
+	}
+	now := time.Now().UTC()
+	if err := m.control.WithContext(opCtx).Model(&types.TenantDataStore{}).
+		Where("tenant_id = ?", tenantID).
+		Updates(map[string]interface{}{
+			"capabilities":    caps,
+			"last_checked_at": &now,
+		}).Error; err != nil {
+		return nil, err
+	}
+	m.router.Invalidate(tenantID)
+	if upgradeErr != nil {
+		return nil, upgradeErr
+	}
+	return m.Status(ctx, tenantID)
+}
+
+// upgradeConcurrency bounds how many planes UpgradeAll migrates at once.
+const upgradeConcurrency = 4
+
+// UpgradeAll upgrades every active dedicated plane. It is meant to run in the
+// background after startup; one failing plane is logged and does not stop the
+// others. golang-migrate takes an advisory lock per database, so replicas that
+// start together serialize on each plane instead of racing.
+func (m *Manager) UpgradeAll(ctx context.Context) {
+	var tenantIDs []uint64
+	if err := m.control.WithContext(ctx).Model(&types.TenantDataStore{}).
+		Where("status = ?", types.DataStoreActive).
+		Pluck("tenant_id", &tenantIDs).Error; err != nil {
+		logger.Errorf(ctx, "dataplane: list data planes to upgrade: %v", err)
+		return
+	}
+	sem := make(chan struct{}, upgradeConcurrency)
+	var wg sync.WaitGroup
+	for _, tenantID := range tenantIDs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(tenantID uint64) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if _, err := m.Upgrade(ctx, tenantID); err != nil {
+				logger.Errorf(ctx, "dataplane: tenant %d stays on its current schema: %v", tenantID, err)
+			}
+		}(tenantID)
+	}
+	wg.Wait()
+}
+
+func (m *Manager) readStore(ctx context.Context, tenantID uint64) (*types.TenantDataStore, error) {
+	var store types.TenantDataStore
+	if err := m.control.WithContext(ctx).Where("tenant_id = ?", tenantID).First(&store).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrStoreMissing
+		}
+		return nil, err
+	}
+	return &store, nil
+}
+
+// migrateAndProbe applies pending migrations and returns the capabilities of
+// the migrated plane.
+func (m *Manager) migrateAndProbe(
+	ctx context.Context, cfg types.ConnectionConfig,
+) (types.DataPlaneCapabilities, error) {
+	migrateURL, err := MigrateURL(cfg)
+	if err != nil {
+		return types.DataPlaneCapabilities{}, err
+	}
+	if err := runDataPlaneMigrations(migrateURL); err != nil {
+		return types.DataPlaneCapabilities{}, fmt.Errorf("migrate dedicated data plane: %w", err)
+	}
+	caps, err := probeDataPlaneCapabilities(ctx, cfg)
+	if err != nil {
+		return caps, fmt.Errorf("probe dedicated data plane: %w", err)
+	}
+	return caps, nil
+}
+
+// requireCurrentSchema refuses to mark a plane active below the schema this
+// binary expects: features would fail at query time with missing relations.
+func requireCurrentSchema(caps types.DataPlaneCapabilities) error {
+	if caps.SchemaVersion < dataPlaneSchemaVersion || caps.SchemaDirty {
+		return fmt.Errorf("dataplane: schema version %d (dirty=%t) is below the required %d",
+			caps.SchemaVersion, caps.SchemaDirty, dataPlaneSchemaVersion)
+	}
 	return nil
 }

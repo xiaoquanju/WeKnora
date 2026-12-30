@@ -25,11 +25,11 @@ var (
 	// ErrTenantNotFound is returned when the control plane has no such tenant.
 	ErrTenantNotFound = errors.New("dataplane: tenant not found")
 	// ErrStoreMissing means a dedicated tenant has no tenant_data_stores row.
-	ErrStoreMissing = errors.New("dataplane: dedicated data plane has no connection config")
-	// ErrNotReady means the dedicated data plane has not finished provisioning.
+	ErrStoreMissing = interfaces.ErrDataPlaneNotConfigured
+	// ErrNotReady means the store row is in a status the router cannot serve.
 	ErrNotReady = errors.New("dataplane: dedicated data plane is not active")
 	// ErrDisabled means the dedicated data plane was intentionally disabled.
-	ErrDisabled = errors.New("dataplane: dedicated data plane is disabled")
+	ErrDisabled = interfaces.ErrDataPlaneDisabled
 	// ErrNotDedicated means a connection was supplied for a shared tenant.
 	ErrNotDedicated = errors.New("dataplane: tenant does not use a dedicated data plane")
 	// ErrAlreadyConfigured means the dedicated plane already has a store row.
@@ -57,24 +57,19 @@ type Router = interfaces.DataPlaneRouter
 
 type gormCatalog struct {
 	db *gorm.DB
-
-	storeTableOnce sync.Once
-	hasStoreTable  bool
 }
-
-// ErrProvisioning means a shared tenant is being switched to a dedicated
-// plane. Its knowledge plane is closed until the switch commits or fails, so
-// no replica can still write rows to the control plane that the switch would
-// strand there.
-var ErrProvisioning = fmt.Errorf("%w (status=%s)", ErrNotReady, types.DataStorePreparing)
 
 func (c *gormCatalog) Mode(ctx context.Context, tenantID uint64) (types.KnowledgeDataPlaneMode, error) {
 	// Pluck into a slice: GORM's Scan into a named string type such as
 	// KnowledgeDataPlaneMode fills the value but leaves RowsAffected at 0,
 	// which read every existing tenant as "not found". NullString also
 	// tolerates a NULL left by an older schema.
+	//
+	// Unscoped: a soft-deleted tenant keeps its mode. Work queued before the
+	// deletion (KB delete, parse, housekeeping) must still reach the plane that
+	// holds its rows instead of failing with "tenant not found".
 	var modes []sql.NullString
-	if err := c.db.WithContext(ctx).Model(&types.Tenant{}).
+	if err := c.db.WithContext(ctx).Unscoped().Model(&types.Tenant{}).
 		Where("id = ?", tenantID).
 		Pluck("knowledge_data_plane_mode", &modes).Error; err != nil {
 		return "", fmt.Errorf("read tenant data plane mode: %w", err)
@@ -82,35 +77,7 @@ func (c *gormCatalog) Mode(ctx context.Context, tenantID uint64) (types.Knowledg
 	if len(modes) == 0 {
 		return "", ErrTenantNotFound
 	}
-	mode := types.KnowledgeDataPlaneMode(modes[0].String).Normalize()
-	if mode == types.KnowledgeDataPlaneShared {
-		preparing, err := c.preparing(ctx, tenantID)
-		if err != nil {
-			return "", err
-		}
-		if preparing {
-			return "", ErrProvisioning
-		}
-	}
-	return mode, nil
-}
-
-// preparing reports whether a shared tenant has a provisioning switch in
-// flight. Databases that predate tenant_data_stores have no switches at all.
-func (c *gormCatalog) preparing(ctx context.Context, tenantID uint64) (bool, error) {
-	c.storeTableOnce.Do(func() {
-		c.hasStoreTable = c.db.Migrator().HasTable(&types.TenantDataStore{})
-	})
-	if !c.hasStoreTable {
-		return false, nil
-	}
-	var n int64
-	if err := c.db.WithContext(ctx).Model(&types.TenantDataStore{}).
-		Where("tenant_id = ? AND status = ?", tenantID, types.DataStorePreparing).
-		Count(&n).Error; err != nil {
-		return false, fmt.Errorf("read tenant data store status: %w", err)
-	}
-	return n > 0, nil
+	return types.KnowledgeDataPlaneMode(modes[0].String).Normalize(), nil
 }
 
 func (c *gormCatalog) Store(ctx context.Context, tenantID uint64) (*types.TenantDataStore, error) {
@@ -149,13 +116,12 @@ type router struct {
 	// storeCache keeps a dedicated tenant's store row for the mode TTL, so a
 	// request does not pay a control-plane query just to find its pool.
 	// Guarded by modeMu; dropped together with the mode on Invalidate.
+	//
+	// Both caches are written back only while the tenant's generation (owned
+	// by pools) is unchanged since the read started, so a catalog read that
+	// raced an Invalidate cannot revive a stale decision for a full TTL.
 	storeCache map[uint64]cachedStore
-	// generations counts per-tenant invalidations (guarded by modeMu). A
-	// catalog read that started before an Invalidate must not write its
-	// result back afterwards, or the stale decision would outlive the
-	// invalidation for a full TTL on this replica.
-	generations map[uint64]uint64
-	now         func() time.Time
+	now        func() time.Time
 
 	hooksMu sync.Mutex
 	hooks   []func(uint64)
@@ -200,15 +166,14 @@ func NewRouter(control *gorm.DB, opts Options) Router {
 		ttl = modeCacheTTL
 	}
 	r := &router{
-		control:     control,
-		catalog:     catalog,
-		modeCache:   make(map[uint64]cachedMode),
-		storeCache:  make(map[uint64]cachedStore),
-		generations: make(map[uint64]uint64),
-		modeTTL:     ttl,
-		now:         time.Now,
-		policy:      opts.AccessPolicy,
-		kbTenants:   make(map[string]uint64),
+		control:    control,
+		catalog:    catalog,
+		modeCache:  make(map[uint64]cachedMode),
+		storeCache: make(map[uint64]cachedStore),
+		modeTTL:    ttl,
+		now:        time.Now,
+		policy:     opts.AccessPolicy,
+		kbTenants:  make(map[string]uint64),
 	}
 	// Pool eviction (LRU, idle TTL, DSN rotation) closes a handle, so every
 	// derived cache must be dropped in the same event.
@@ -232,15 +197,15 @@ func (r *router) Mode(ctx context.Context, tenantID uint64) (types.KnowledgeData
 		r.modeMu.Unlock()
 		return cached.mode, nil
 	}
-	generation := r.generations[tenantID]
 	r.modeMu.Unlock()
+	generation := r.pools.generation(tenantID)
 
 	mode, err := r.catalog.Mode(ctx, tenantID)
 	if err != nil {
 		return "", err
 	}
 	r.modeMu.Lock()
-	if r.generations[tenantID] == generation {
+	if r.pools.generation(tenantID) == generation {
 		r.modeCache[tenantID] = cachedMode{mode: mode, expiresAt: r.now().Add(r.modeTTL)}
 	}
 	r.modeMu.Unlock()
@@ -254,33 +219,34 @@ func (r *router) store(ctx context.Context, tenantID uint64) (*types.TenantDataS
 		r.modeMu.Unlock()
 		return cached.store, nil
 	}
-	generation := r.generations[tenantID]
 	r.modeMu.Unlock()
+	generation := r.pools.generation(tenantID)
 	store, err := r.catalog.Store(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
 	r.modeMu.Lock()
-	if r.generations[tenantID] == generation {
+	if r.pools.generation(tenantID) == generation {
 		r.storeCache[tenantID] = cachedStore{store: store, expiresAt: r.now().Add(r.modeTTL)}
 	}
 	r.modeMu.Unlock()
 	return store, nil
 }
 
+// Invalidate drops every cached decision and the pool of one tenant.
+//
+// Order matters. The generation is bumped (and the pool retired) first, so a
+// catalog read or dial already in flight can no longer install its result;
+// the routing caches are cleared next; the hooks run last, so a derived cache
+// (retriever engines) cannot rebuild on the old pool under the new
+// generation. Between the steps a request may still get the retiring handle,
+// which stays open for its grace period.
 func (r *router) Invalidate(tenantID uint64) {
+	r.pools.invalidate(tenantID)
 	r.modeMu.Lock()
-	r.generations[tenantID]++
 	delete(r.modeCache, tenantID)
 	delete(r.storeCache, tenantID)
 	r.modeMu.Unlock()
-	// The pool is retired before the hooks run, never after: a hook-first
-	// order would let a concurrent rebuild pick up the old pool and cache an
-	// engine on it under the new generation. In the gap below a derived cache
-	// can still return an engine on the retiring handle, which stays open for
-	// the grace period, so that request still completes.
-	r.pools.invalidate(tenantID)
-	// Derived caches must drop their entry even when no pool was open.
 	r.runHooks(tenantID)
 }
 
@@ -302,6 +268,9 @@ func (r *router) Close() {
 }
 
 func (r *router) ForTenant(ctx context.Context, tenantID uint64) (*gorm.DB, error) {
+	// Sampled before any catalog read: a pool dialled from a store row read
+	// before a concurrent Invalidate must not be cached afterwards.
+	generation := r.pools.generation(tenantID)
 	mode, err := r.Mode(ctx, tenantID)
 	if err != nil {
 		return nil, err
@@ -324,7 +293,7 @@ func (r *router) ForTenant(ctx context.Context, tenantID uint64) (*gorm.DB, erro
 	if err != nil {
 		return nil, err
 	}
-	db, err := r.pools.get(tenantID, dsn)
+	db, err := r.pools.getAt(tenantID, dsn, generation)
 	if err != nil {
 		return nil, err
 	}

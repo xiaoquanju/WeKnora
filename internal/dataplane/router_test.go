@@ -164,8 +164,7 @@ func TestRouterRejectsUnreadyAndDisabledPlanes(t *testing.T) {
 		status types.TenantDataStoreStatus
 		want   error
 	}{
-		{"preparing", types.DataStorePreparing, ErrNotReady},
-		{"failed", types.DataStoreFailed, ErrNotReady},
+		{"unknown", types.TenantDataStoreStatus("bogus"), ErrNotReady},
 		{"disabled", types.DataStoreDisabled, ErrDisabled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

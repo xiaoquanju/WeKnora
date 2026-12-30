@@ -366,7 +366,7 @@ const canSeeSection = (key: string): boolean => {
   }
   // 数据隔离页只对创建时选择隔离模式的空间开放；共享空间没有该设置页。
   if (key === 'data-isolation') {
-    if (authStore.tenant?.knowledge_data_plane_mode !== 'dedicated') return false
+    if (authStore.currentDataPlaneMode !== 'dedicated') return false
     if (authStore.isSystemAdmin) return true
   }
   const min = SETTINGS_SECTION_MIN_ROLE[key] ?? 'viewer'

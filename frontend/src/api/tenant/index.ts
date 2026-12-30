@@ -314,7 +314,7 @@ export async function deleteTenant(
  * 路由：POST /api/v1/tenants（router 上不挂 g.CrossTenant()，自助场景使用）。
  */
 export async function createTenant(
-  payload: { name: string; description?: string },
+  payload: { name: string; description?: string; knowledge_data_plane_mode?: KnowledgeDataPlaneMode },
 ): Promise<{ success: boolean; data?: TenantInfo; message?: string }> {
   try {
     const response = await post('/api/v1/tenants', payload)
@@ -361,7 +361,7 @@ export async function searchTenants(params: SearchTenantsParams = {}): Promise<S
   }
 }
 
-export type DataPlaneStoreStatus = 'preparing' | 'active' | 'failed' | 'disabled'
+export type DataPlaneStoreStatus = 'active' | 'disabled'
 
 export interface DataPlaneConnectionConfig {
   addr?: string
@@ -376,8 +376,13 @@ export interface DataPlaneConnectionConfig {
 export interface DataPlaneCapabilities {
   retriever_ready?: boolean
   has_vector?: boolean
-  has_pg_search?: boolean
+  /** 'pg_search' (ParadeDB) or 'pg_textsearch'; absent when neither is installed. */
+  bm25_dialect?: string
+  has_bm25_index?: boolean
   schema_version?: number
+  schema_dirty?: boolean
+  /** Set when the last schema upgrade failed; details are in the server log. */
+  upgrade_error?: string
 }
 
 export interface TenantDataPlaneStatus {

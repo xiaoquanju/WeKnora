@@ -152,6 +152,9 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// part of initDatabase because documents live on the knowledge plane each
 	// tenant owns, so the sweep needs the router.
 	must(container.Invoke(resetStartupPendingTasks))
+	// Bring every bound dedicated plane up to this release's schema, in the
+	// background so one slow tenant database cannot delay startup.
+	must(container.Invoke(startDataPlaneUpgrades))
 	must(container.Invoke(registerRedisCleanup))
 	must(container.Invoke(registerLangfuseCleanup))
 
@@ -1958,10 +1961,19 @@ func initDataPlaneRouter(db *gorm.DB, cfg *config.Config) dataplane.Router {
 	})
 }
 
-// initDataPlaneManager is shared by the create-tenant path (bind the plane at
-// creation) and the admin status/reprobe endpoints.
+// initDataPlaneManager provides the one Manager shared by tenant creation,
+// the workspace data plane endpoints and the admin lifecycle endpoints.
 func initDataPlaneManager(db *gorm.DB, r dataplane.Router) *dataplane.Manager {
 	return dataplane.NewManager(db, r)
+}
+
+// startDataPlaneUpgrades applies pending data plane migrations to every
+// active dedicated plane after startup.
+func startDataPlaneUpgrades(m *dataplane.Manager) {
+	if m == nil || os.Getenv("DB_DRIVER") == "sqlite" {
+		return
+	}
+	go m.UpgradeAll(context.Background())
 }
 
 func initKnowledgeRepository(db *gorm.DB, router dataplane.Router) interfaces.KnowledgeRepository {

@@ -12,44 +12,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestDataPlaneMigrationGroupLoads walks the whole data-plane group: versions
+// are contiguous from 1 and every up file parses. internal/dataplane asserts
+// that dataPlaneSchemaVersion equals the last version found here.
 func TestDataPlaneMigrationGroupLoads(t *testing.T) {
 	src, err := iofs.New(migrations.DataPlaneFS, "dataplane")
 	require.NoError(t, err)
 	defer func() { _ = src.Close() }()
 
-	first, err := src.First()
+	want := []string{
+		"knowledge_plane",
+		"retriever",
+		"knowledge_parse_attempt",
+		"wiki_page_contributions",
+		"pg_graph",
+	}
+	version, err := src.First()
 	require.NoError(t, err)
-	require.Equal(t, uint(1), first)
-	up, identifier, err := src.ReadUp(first)
-	require.NoError(t, err)
-	defer func() { _ = up.Close() }()
-	require.Contains(t, identifier, "knowledge_plane")
-
-	next, err := src.Next(first)
-	require.NoError(t, err)
-	require.Equal(t, uint(2), next)
-	_, identifier, err = src.ReadUp(next)
-	require.NoError(t, err)
-	require.Contains(t, identifier, "retriever")
-
-	third, err := src.Next(next)
-	require.NoError(t, err)
-	require.Equal(t, uint(3), third)
-	_, identifier, err = src.ReadUp(third)
-	require.NoError(t, err)
-	require.Contains(t, identifier, "knowledge_parse_attempt")
-
-	fourth, err := src.Next(third)
-	require.NoError(t, err)
-	require.Equal(t, uint(4), fourth)
-	_, identifier, err = src.ReadUp(fourth)
-	require.NoError(t, err)
-	require.Contains(t, identifier, "wiki_page_contributions")
-
-	// The group ends here. internal/dataplane asserts that its
-	// dataPlaneSchemaVersion matches the last version of the group.
-	_, err = src.Next(fourth)
-	require.Error(t, err)
+	for i, name := range want {
+		require.Equal(t, uint(i+1), version)
+		up, identifier, err := src.ReadUp(version)
+		require.NoError(t, err)
+		_ = up.Close()
+		require.Contains(t, identifier, name)
+		next, err := src.Next(version)
+		if i == len(want)-1 {
+			require.Error(t, err, "the data-plane group has a migration this test does not list")
+			break
+		}
+		require.NoError(t, err)
+		version = next
+	}
 }
 
 func TestDataPlaneGroupHasNoControlPlaneTables(t *testing.T) {

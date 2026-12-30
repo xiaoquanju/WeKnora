@@ -10,6 +10,7 @@ export default {
     count: '資料数（1～100）',
     batchLimit: '上限件数',
     totalCount: '全 {count} 件',
+    unavailableTenants: '次のワークスペースのデータベースに接続できないため、その資料は表示されていません：{ids}',
     batchStart: 'Wiki を一括開始',
     confirmBatchScoped: '検索条件「{search}」に一致する待機中の資料から、古い順に最大 {count} 件の Wiki 処理を予約しますか？',
     confirmBatchAll: '全ワークスペースの待機中の資料から、古い順に最大 {count} 件の Wiki 処理を予約しますか？',

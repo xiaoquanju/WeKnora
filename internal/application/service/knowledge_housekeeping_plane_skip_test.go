@@ -51,15 +51,16 @@ func TestHousekeeping_BrokenPlaneIsSkipped(t *testing.T) {
 	control := openPlaneSkipDB(t, true)
 	require.NoError(t, control.Exec(housekeepingSpansDDL).Error)
 	require.NoError(t, control.Exec(housekeepingPendingOpsDDL).Error)
-	require.NoError(t, control.Exec(`CREATE TABLE tenants (
-		id INTEGER PRIMARY KEY,
-		knowledge_data_plane_mode TEXT NOT NULL DEFAULT 'shared',
-		deleted_at DATETIME)`).Error)
+	require.NoError(t, control.AutoMigrate(&types.TenantDataStore{}))
 	// 10000 sorts before 20000, so an abort on the broken plane would also
-	// starve the healthy one.
-	require.NoError(t, control.Exec(`INSERT INTO tenants (id, knowledge_data_plane_mode) VALUES
-		(1, 'shared'), (10000, ?), (20000, ?)`,
-		types.KnowledgeDataPlaneDedicated, types.KnowledgeDataPlaneDedicated).Error)
+	// starve the healthy one. 30000 is disabled and must not be dialled.
+	for _, store := range []types.TenantDataStore{
+		{TenantID: 10000, Status: types.DataStoreActive},
+		{TenantID: 20000, Status: types.DataStoreActive},
+		{TenantID: 30000, Status: types.DataStoreDisabled},
+	} {
+		require.NoError(t, control.Create(&store).Error)
+	}
 
 	broken := openPlaneSkipDB(t, false) // no knowledges table: every query fails
 	healthy := openPlaneSkipDB(t, true)

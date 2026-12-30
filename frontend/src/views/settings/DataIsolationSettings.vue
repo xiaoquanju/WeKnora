@@ -197,12 +197,8 @@ const statusText = computed(() => {
   switch (status.value?.status) {
     case 'active':
       return t('settings.dataIsolation.statusActive')
-    case 'failed':
-      return t('settings.dataIsolation.statusFailed')
     case 'disabled':
       return t('settings.dataIsolation.statusDisabled')
-    case 'preparing':
-      return t('settings.dataIsolation.statusPreparing')
     default:
       return t('settings.dataIsolation.configured')
   }
@@ -212,9 +208,7 @@ const statusTone = computed(() => {
   if (!configured.value) return 'gray'
   switch (status.value?.status) {
     case 'active':
-      return 'green'
-    case 'failed':
-      return 'red'
+      return status.value?.capabilities?.upgrade_error ? 'red' : 'green'
     default:
       return 'gray'
   }
@@ -248,11 +242,15 @@ const detailRows = computed(() => {
       value: caps.has_vector ? t('common.yes') : t('common.no'),
     })
   }
-  if (typeof caps?.has_pg_search === 'boolean') {
+  if (caps) {
     rows.push({
       label: t('settings.dataIsolation.fullTextSupport'),
-      value: caps.has_pg_search ? t('common.yes') : t('common.no'),
+      value: caps.bm25_dialect && caps.has_bm25_index ? caps.bm25_dialect : t('common.no'),
+      mono: !!(caps.bm25_dialect && caps.has_bm25_index),
     })
+  }
+  if (caps?.upgrade_error) {
+    rows.push({ label: t('settings.dataIsolation.upgradeError'), value: t('settings.dataIsolation.upgradeErrorValue') })
   }
   if (typeof caps?.schema_version === 'number') {
     rows.push({

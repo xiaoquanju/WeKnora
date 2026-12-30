@@ -100,14 +100,8 @@ func TestUserServiceRegisterHonoursKnowledgeDataPlaneMode(t *testing.T) {
 			if tenantSvc.created.KnowledgeDataPlaneMode != tc.expected {
 				t.Fatalf("tenant mode = %q, want %q", tenantSvc.created.KnowledgeDataPlaneMode, tc.expected)
 			}
-			// The registration choice is persisted on the account so later
-			// workspaces inherit it even after this one is deleted.
 			if repo.created == nil {
 				t.Fatal("user was not created")
-			}
-			pref := repo.created.Preferences.DefaultKnowledgeDataPlaneMode
-			if pref == nil || *pref != tc.expected {
-				t.Fatalf("default mode preference = %v, want %q", pref, tc.expected)
 			}
 			if user.TenantID != 99 || repo.created.TenantID != 99 {
 				t.Fatalf("user was not attached to the created workspace: user=%d created=%+v", user.TenantID, repo.created)
@@ -157,9 +151,6 @@ func TestUserServiceRegisterTenantlessSkipsTenantCreation(t *testing.T) {
 	}
 	if user.TenantID != 0 || repo.created == nil || repo.created.TenantID != 0 {
 		t.Fatalf("tenantless user persisted with tenant: user=%d created=%v", user.TenantID, repo.created)
-	}
-	if repo.created.Preferences.DefaultKnowledgeDataPlaneMode != nil {
-		t.Fatal("tenantless registration should not store a default data plane mode")
 	}
 }
 
