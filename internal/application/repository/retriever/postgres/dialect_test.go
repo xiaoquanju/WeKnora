@@ -11,11 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func expectPGTextSearchDialect(mock sqlmock.Sqlmock, version string) {
-	mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"extname", "extversion"}).AddRow("pg_textsearch", version))
-	mock.ExpectQuery(regexp.QuoteMeta(toBM25QuerySQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"present"}).AddRow(1))
+func expectPGTextSearchDialect(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL)).WillReturnRows(dialectRow(nil, true, true))
 }
 
 // The pg_textsearch shape is two <@> occurrences (SELECT + ORDER BY), no
@@ -23,7 +20,7 @@ func expectPGTextSearchDialect(mock sqlmock.Sqlmock, version string) {
 // third <@> costs about 20x in the Docker measurements (see design §13.5).
 func TestKeywordsRetrievePGTextSearchSQLShape(t *testing.T) {
 	repo, mock := newKeywordTestRepository(t)
-	expectPGTextSearchDialect(mock, "1.3.1")
+	expectPGTextSearchDialect(mock)
 	params := types.RetrieveParams{
 		RetrieverType:    types.KeywordsRetrieverType,
 		Query:            "云数据库 ' OR 1=1 --",
@@ -55,7 +52,7 @@ func TestKeywordsRetrievePGTextSearchSQLShape(t *testing.T) {
 // score 0 after the real hits; they must not reach fusion as keyword hits.
 func TestKeywordsRetrievePGTextSearchDropsZeroScoreRows(t *testing.T) {
 	repo, mock := newKeywordTestRepository(t)
-	expectPGTextSearchDialect(mock, "1.7.0")
+	expectPGTextSearchDialect(mock)
 	mock.ExpectQuery(`SELECT -\(content <@> to_bm25query.*ORDER BY content <@> to_bm25query`).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "chunk_id", "score"}).
 			AddRow(1, "hit-1", 4.25).
@@ -78,7 +75,7 @@ func TestKeywordsRetrievePGTextSearchDropsZeroScoreRows(t *testing.T) {
 
 func TestKeywordDialectProbeCachingAndPerRepository(t *testing.T) {
 	repo, mock := newKeywordTestRepository(t)
-	expectPGTextSearchDialect(mock, "1.7.0")
+	expectPGTextSearchDialect(mock)
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
@@ -103,25 +100,18 @@ func TestKeywordDialectProbeCanceledContextCanRetry(t *testing.T) {
 	cancel()
 	_, err := repo.probeKeywordDialect(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	expectPGTextSearchDialect(mock, "1.3.1")
+	expectPGTextSearchDialect(mock)
 	dialect, err := repo.probeKeywordDialect(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "pg_textsearch", dialect.name())
 }
 
-func TestBM25VersionBelow(t *testing.T) {
-	for _, tc := range []struct {
-		version string
-		want    bool
-	}{
-		{"1.3.1", true},
-		{"1.5.1", true},
-		{"1.6.0", true},
-		{"1.6.1", false},
-		{"1.7.0", false},
-		{"2.0", false},
-		{"1.3.1-dev", false},
-	} {
-		require.Equal(t, tc.want, bm25VersionBelow(tc.version, "1.6.1"), tc.version)
-	}
+// When both dialects are installed the ParadeDB one wins, matching the
+// migrations, which only build the pg_textsearch index without pg_search.
+func TestKeywordDialectPrefersPGSearch(t *testing.T) {
+	repo, mock := newKeywordTestRepository(t)
+	mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL)).WillReturnRows(dialectRow("paradedb.score", true, true))
+	dialect, err := repo.probeKeywordDialect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, pgSearchDialect{scoreFn: "paradedb.score"}, dialect)
 }

@@ -73,8 +73,8 @@ def main():
         ap.error('provide --dsn or --container')
     db = DB(args.dsn, args.container, args.db)
 
-    version = db.sql("SELECT extversion FROM pg_extension WHERE extname='pg_textsearch'")
-    check('pg_textsearch installed', bool(version), version)
+    installed = db.sql("SELECT 1 FROM pg_extension WHERE extname='pg_textsearch'")
+    check('pg_textsearch installed', installed == '1')
     indexdef = db.sql(f"SELECT indexdef FROM pg_indexes WHERE indexname='{INDEX}'")
     check('BM25 index uses frozen config name', 'text_config' in indexdef and CONFIG in indexdef, indexdef)
 
@@ -100,20 +100,25 @@ def main():
         rows,
         "SELECT count(*) FROM (" + scored + ') t WHERE t.score > 0;',
         "SELECT count(*) FROM (" + scored + ') t WHERE t.score = 0;',
-        "SELECT count(*) FROM (SELECT id FROM embeddings "
-        f"ORDER BY content <@> to_bm25query('云数据库', '{INDEX}') LIMIT 100) t;",
+        # The Chinese row must be the top hit with a positive score; counting
+        # rows alone passes even when the config cannot segment Chinese.
+        "SELECT coalesce((SELECT source_id FROM (SELECT source_id, -(content <@> "
+        f"to_bm25query('云数据库', '{INDEX}')) AS score FROM embeddings "
+        f"ORDER BY content <@> to_bm25query('云数据库', '{INDEX}') LIMIT 1) t "
+        "WHERE t.score > 0), '<none>');",
         'ROLLBACK;',
     ])
     out = db.sql(script).splitlines()
-    hits, zeros, cn_hits = (int(v) for v in out[:3])
+    hits, zeros, cn_top = int(out[0]), int(out[1]), out[2]
     check('OR recall (alpha-only + beta-only + both)', hits == 3, f'hits={hits}')
     check('no zero-score rows under ordered scan', zeros == 0, f'zeros={zeros}')
-    check('Chinese query recalls', cn_hits >= 1, f'hits={cn_hits}')
+    check('Chinese query ranks the Chinese row first', cn_top == 'cn',
+          f'top={cn_top} (is public.weknora_bm25 based on a Chinese parser such as jiebacfg?)')
 
     # Language adaptation is DB-side only (ALTER MAPPING + REINDEX CONCURRENTLY);
     # the setup/troubleshooting docs cover that workflow, this script only checks
     # that the deployed dialect and index are the ones the Go code expects.
-    print(f'OK: pg_textsearch {version} recall checks passed on {INDEX}')
+    print(f'OK: pg_textsearch recall checks passed on {INDEX}')
 
 
 if __name__ == '__main__':

@@ -73,21 +73,21 @@ ParadeDB 存量库的镜像与扩展版本升级见[ParadeDB 升级](06-paradedb
 
 ### pg_textsearch 方言：探测失败与排序/分数不一致
 
-`postgres` 驱动按 `pg_extension` + `pg_proc` 自动选择 BM25 方言。常见报错与排查顺序：
+`postgres` 驱动按系统目录自动选择 BM25 方言：有 `paradedb.score` / `pgsearch.score` 用 pg_search，否则有 `to_bm25query(text,text)` 且存在 `embeddings_search_idx` 用 pg_textsearch。常见报错与排查顺序：
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `requires pg_search or pg_textsearch BM25 support` | 目标库两种扩展都没装 | 检查 `pg_extension`；`pg_textsearch` 需 `shared_preload_libraries` 预加载并重启 |
-| `requires to_bm25query(text, text)` | 扩展装了一半或版本不匹配 | `SELECT p.oid::regprocedure FROM pg_proc p WHERE p.proname='to_bm25query'` |
+| `pg_textsearch is installed but the BM25 index embeddings_search_idx is missing` | 迁移运行时还没有 `public.weknora_bm25`，索引被跳过 | 按[初始化 SOP](../06-development/07-pg-textsearch-setup.md)建好 config，再手工建同名索引（DDL 同 `000002` 的 pg_textsearch 分支） |
 | `function to_bm25query(unknown, unknown) does not exist` / `operator does not exist: text <@> ...` | `search_path` 缺少 `public` | 连接串保留 `public`，不要在 Go 侧做 schema 限定 |
-| `cache lookup failed for text search configuration ...` | 曾 `DROP` 过 `public.weknora_bm25`（1.7.0 之前索引按 config OID 绑定） | 只 `ALTER MAPPING` + `REINDEX`，绝不 DROP；见[初始化 SOP](../06-development/07-pg-textsearch-setup.md) |
-| 关键词排序偶有偏差、分数与排序不一致 | 1.6.1 之前 ordered-scan / correlated-filter 排序缺陷；或 SQL 形状退化为外层 `Sort` | 查能力位 `bm25_dialect_version`（<1.6.1 启动会 WARN）；`EXPLAIN` 应出现 `Index Scan ... Order By` 且无外层 `Sort` |
+| `cache lookup failed for text search configuration ...` | 曾 `DROP` 过 `public.weknora_bm25`（索引按 config OID 绑定） | 只 `ALTER MAPPING` + `REINDEX`，绝不 DROP；见[初始化 SOP](../06-development/07-pg-textsearch-setup.md) |
+| 关键词查询变慢 | SQL 形状退化为外层 `Sort`（standalone scoring） | `EXPLAIN` 应出现 `Index Scan ... Order By` 且无外层 `Sort` |
 
 有序 BM25 索引扫描不返回零分行；若计划退化成 standalone scoring，零分行会回来但恒排在命中之后，可能挤占 TopK 槽位并污染 RRF 排名。此时不要给关键词 SQL 补零分过滤（会多出一次 `<@>` 并使计划退化），而应按上表检查执行计划与慢查询。可用的复核脚本：`python3 scripts/test_pg_textsearch_recall.py --container <容器> --db <库>`。
 
 ### Dirty 状态
 
-`AUTO_RECOVER_DIRTY` 在主库容器启动路径默认开启（环境变量不为 `false` 即开启），启动时会尝试重设迁移版本并重跑；库入口 `RunMigrations` 与数据面 `RunDataPlaneMigrations` 则硬编码关闭。**数据面没有 dirty 自动恢复**：数据面迁移失败会把 store 置为 `failed`，需要人工介入。这是重试机制，不能修复扩展缺失、磁盘不足或手工修改导致的 schema 差异。
+`AUTO_RECOVER_DIRTY` 在主库容器启动路径默认开启（环境变量不为 `false` 即开启），启动时会尝试重设迁移版本并重跑；库入口 `RunMigrations` 与数据面 `RunDataPlaneMigrations` 则硬编码关闭。**数据面没有 dirty 自动恢复**：隔离空间的库升级失败时继续按旧 schema 服务，能力位里记下 `upgrade_error`，人工处理后调用系统管理接口 `PUT /api/v1/system/admin/tenants/{id}/data-plane`（`{"action":"upgrade"}`）或重启服务重试。这是重试机制，不能修复扩展缺失、磁盘不足或手工修改导致的 schema 差异。
 
 人工恢复时，先停止应用写入，并检查失败迁移是否留下部分变更。只有确认数据库已经符合上一成功版本、且失败迁移可安全重跑后，才使用 `force`。它**只修改迁移版本标记，不执行回滚 SQL**。例如，确认上一成功版本为 98 后：
 

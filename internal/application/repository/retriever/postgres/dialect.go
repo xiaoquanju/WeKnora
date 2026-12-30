@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/Tencent/WeKnora/internal/logger"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -16,16 +13,22 @@ import (
 // Language and text search configuration names live entirely in PostgreSQL.
 const bm25IndexName = "embeddings_search_idx"
 
-const keywordDialectSQL = `SELECT extname, extversion FROM pg_catalog.pg_extension
-WHERE extname IN ('pg_search', 'pg_textsearch')`
-
-// A half-installed pg_textsearch makes every keyword query fail at runtime,
-// so pg_extension alone is not enough to decide the dialect.
-const toBM25QuerySQL = `SELECT 1 FROM pg_catalog.pg_proc
-WHERE proname = 'to_bm25query' AND pronargs = 2 AND prokind = 'f'
-  AND proargtypes[0] = 'pg_catalog.text'::regtype
-  AND proargtypes[1] = 'pg_catalog.text'::regtype
-LIMIT 1`
+// keywordDialectSQL reads everything the dialect decision needs in one round
+// trip. The score function name is selected from a fixed list of schemas:
+// ParadeDB exposes paradedb.score, some PolarDB pg_search builds pgsearch.score.
+// It is detected by function rather than by extension name for that reason.
+const keywordDialectSQL = `SELECT
+  (SELECT n.nspname || '.score'
+     FROM pg_catalog.pg_proc p
+     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname IN ('paradedb', 'pgsearch')
+      AND p.proname = 'score' AND p.prokind = 'f' AND p.pronargs = 1
+      AND p.proargtypes[0] = 'pg_catalog.anyelement'::regtype
+      AND p.prorettype = 'pg_catalog.float4'::regtype
+    ORDER BY CASE n.nspname WHEN 'paradedb' THEN 0 ELSE 1 END
+    LIMIT 1) AS score_function,
+  to_regprocedure('to_bm25query(text,text)') IS NOT NULL AS has_to_bm25query,
+  to_regclass('` + bm25IndexName + `') IS NOT NULL AS has_bm25_index`
 
 // keywordDialect isolates the SQL shape differences of the two BM25 dialects.
 type keywordDialect interface {
@@ -76,7 +79,6 @@ func (d pgSearchDialect) keepMatches(rows []pgVectorWithScore) []pgVectorWithSco
 
 type pgTextSearchDialect struct {
 	indexName string
-	version   string
 }
 
 func (d pgTextSearchDialect) name() string { return "pg_textsearch" }
@@ -120,92 +122,47 @@ func (d pgTextSearchDialect) orderBy(query string) clause.Expression {
 }
 
 // probeKeywordDialect lazily detects the dialect from the actual database
-// capabilities. Success is cached per repository instance; a failed probe does
-// not poison the cache, so transient catalog errors can be retried.
+// capabilities. pg_search wins when both are present. Success is cached per
+// repository instance; a failed probe does not poison the cache, so transient
+// catalog errors can be retried.
 func (g *pgRepository) probeKeywordDialect(ctx context.Context) (keywordDialect, error) {
-	g.keywordScoreMu.Lock()
-	defer g.keywordScoreMu.Unlock()
+	g.keywordDialectMu.Lock()
+	defer g.keywordDialectMu.Unlock()
 	if g.keywordDialect != nil {
 		return g.keywordDialect, nil
 	}
 
-	var extensions []struct {
-		ExtName    string `gorm:"column:extname"`
-		ExtVersion string `gorm:"column:extversion"`
+	var row struct {
+		ScoreFunction  *string `gorm:"column:score_function"`
+		HasToBM25Query bool    `gorm:"column:has_to_bm25query"`
+		HasBM25Index   bool    `gorm:"column:has_bm25_index"`
 	}
-	if err := g.db.WithContext(ctx).Raw(keywordDialectSQL).Scan(&extensions).Error; err != nil {
+	if err := g.db.WithContext(ctx).Raw(keywordDialectSQL).Scan(&row).Error; err != nil {
 		return nil, fmt.Errorf("detect PostgreSQL BM25 dialect: %w", err)
-	}
-	versions := make(map[string]string, len(extensions))
-	for _, ext := range extensions {
-		versions[ext.ExtName] = ext.ExtVersion
 	}
 
 	var dialect keywordDialect
-	_, hasPGSearch := versions["pg_search"]
 	switch {
-	case hasPGSearch:
-		scoreFn, err := g.probeScoreFunction(ctx)
-		if err != nil {
-			return nil, err
-		}
-		dialect = pgSearchDialect{scoreFn: scoreFn}
+	case row.ScoreFunction != nil:
+		dialect = pgSearchDialect{scoreFn: *row.ScoreFunction}
+	case row.HasToBM25Query && row.HasBM25Index:
+		dialect = pgTextSearchDialect{indexName: bm25IndexName}
+	case row.HasToBM25Query:
+		return nil, errors.New("pg_textsearch is installed but the BM25 index " + bm25IndexName +
+			" is missing; create public.weknora_bm25 and re-run the migration")
 	default:
-		version, ok := versions["pg_textsearch"]
-		if !ok {
-			return nil, errors.New("PostgreSQL keyword retrieval requires pg_search or " +
-				"pg_textsearch BM25 support; check the installed extensions")
-		}
-		var present int
-		if err := g.db.WithContext(ctx).Raw(toBM25QuerySQL).Scan(&present).Error; err != nil {
-			return nil, fmt.Errorf("detect pg_textsearch to_bm25query(text, text): %w", err)
-		}
-		if present != 1 {
-			return nil, errors.New("pg_textsearch keyword retrieval requires " +
-				"to_bm25query(text, text); check pg_textsearch extension compatibility")
-		}
-		if bm25VersionBelow(version, "1.6.1") {
-			logger.GetLogger(ctx).Warnf(
-				"[Postgres] pg_textsearch %s predates the 1.6.1 ordered-scan ranking fix; "+
-					"verify keyword ranking before production use", version)
-		}
-		dialect = pgTextSearchDialect{indexName: bm25IndexName, version: version}
+		return nil, errors.New("PostgreSQL keyword retrieval requires pg_search or " +
+			"pg_textsearch BM25 support; check the installed extensions")
 	}
-
 	g.keywordDialect = dialect
 	return dialect, nil
 }
 
-// bm25VersionBelow compares dotted numeric extension versions; unparsable
-// versions are treated as "not below" so we never WARN on unknown formats.
-func bm25VersionBelow(version, target string) bool {
-	parse := func(s string) []int {
-		parts := strings.Split(s, ".")
-		out := make([]int, 0, len(parts))
-		for _, p := range parts {
-			n, err := strconv.Atoi(p)
-			if err != nil {
-				return nil
-			}
-			out = append(out, n)
-		}
-		return out
-	}
-	a, b := parse(version), parse(target)
-	if a == nil || b == nil {
-		return false
-	}
-	for i := 0; i < len(a) || i < len(b); i++ {
-		var x, y int
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			return x < y
-		}
-	}
-	return false
+// CheckKeywordSupport runs the dialect probe once against db. Startup uses it
+// so that a database missing its BM25 index (for example pg_textsearch without
+// public.weknora_bm25 when the migration ran) is reported in the logs right
+// away instead of on the first keyword query.
+func CheckKeywordSupport(ctx context.Context, db *gorm.DB) error {
+	_, err := (&pgRepository{db: db}).probeKeywordDialect(ctx)
+	return err
 }

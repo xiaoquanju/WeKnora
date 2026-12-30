@@ -8,7 +8,7 @@
 
 - 迁移 `migrations/versioned/000002_embeddings.up.sql` 与 `migrations/dataplane/000002_retriever.up.sql` 已按方言条件化：只有 `pg_search` 可用时走原 ParadeDB DDL；`pg_textsearch` 分支用 `USING bm25 (content) WITH (text_config='public.weknora_bm25')`。
 - `text_config` 必填，config 不存在时迁移会 `RAISE WARNING` 跳过建索引，数据面能力位表现为 `has_bm25_index=false`、`retriever_ready=false`。
-- 数据面（空间隔离存储）没有 dirty 自动恢复，迁移失败后 store 会被置为 `failed`，只能人工介入，所以前置条件必须先满足。
+- 隔离空间的数据库在绑定前会做前置检查：装了 `pg_textsearch` 却没有 `public.weknora_bm25` 时直接拒绝绑定，不会建出没有 BM25 索引的库。
 - `public.weknora_bm25` 是**冻结契约名**：代码与迁移只认它；语言适配靠改它的 mapping，不靠换名字。
 
 ## 一次性初始化（DBA）
@@ -71,22 +71,16 @@ COMMENT ON TEXT SEARCH CONFIGURATION public.weknora_bm25
 ```
 
 - 索引名不变、代码不变、不用重传文档、不用重算 embedding，向量 HNSW 索引不受影响。
-- `REINDEX INDEX CONCURRENTLY` 在 1.3.1 / 1.7.0 实测通过；仍建议低峰窗口。切换前后 BM25 分数不可比，缓存的 prepared plan 可能需要 `DEALLOCATE` 或应用重连。
-- 换 config 名或调 `k1`/`b` 不必 `DROP INDEX`：
-
-```sql
-ALTER INDEX embeddings_search_idx SET (text_config = 'public.weknora_bm25_v2');
-REINDEX INDEX CONCURRENTLY embeddings_search_idx;
-```
-
-- **只 ALTER、绝不 DROP**：1.7.0 之前索引按 config OID 绑定，`DROP TEXT SEARCH CONFIGURATION ... CASCADE` 会让已有索引失效（1.3.1 报 `cache lookup failed for text search configuration`），`REINDEX` 后才能恢复。
+- `REINDEX INDEX CONCURRENTLY` 实测可用；仍建议低峰窗口。切换前后 BM25 分数不可比，缓存的 prepared plan 可能需要 `DEALLOCATE` 或应用重连。
+- 配置名固定为 `public.weknora_bm25`，不要改名：迁移、前置检查和文档都只认这个名字。
+- **只 ALTER、绝不 DROP**：索引按 config OID 绑定，`DROP TEXT SEARCH CONFIGURATION ... CASCADE` 会让已有索引失效（报 `cache lookup failed for text search configuration`），`REINDEX` 后才能恢复。
 - 大批量入库后可执行 `bm25_force_merge()`。
 
 ## 能力位与排障
 
-开通独立数据面时，探测会返回 `has_vector=t`、`has_text_search=t`、`bm25_dialect=pg_textsearch`、`bm25_dialect_version=<实际版本>`、`has_bm25_index=t` 与 `retriever_ready=true`。为兼容前端，`has_pg_search` 字段名保留，语义已改为"具备任一 BM25 方言"。
+隔离空间绑定数据库后，能力位为 `has_vector=true`、`bm25_dialect=pg_textsearch`、`has_bm25_index=true`、`schema_version` 等于当前数据面迁移版本，`retriever_ready=true`。
 
-1.6.1 之前版本存在 ordered-scan / correlated-filter 排序修复缺口，启动会打 WARN；上线前请用固定查询集复测分数与排序一致性。方言探测失败、零分行挤占 TopK、排序/分数不一致的排查顺序见[故障排查](../01-getting-started/05-troubleshooting.md#pg_textsearch-方言探测失败与排序分数不一致)。
+主库启动时会探测一次 BM25 能力：既没有 `pg_search` 也没有可用的 `pg_textsearch` 索引时打 ERROR 日志，关键词与混合检索在修好之前都会失败。方言探测失败、零分行挤占 TopK 的排查顺序见[故障排查](../01-getting-started/05-troubleshooting.md#pg_textsearch-方言探测失败与排序分数不一致)。
 
 ## 边界
 

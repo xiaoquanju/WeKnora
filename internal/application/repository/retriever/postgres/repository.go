@@ -19,10 +19,9 @@ import (
 
 // pgRepository implements PostgreSQL-based retrieval operations
 type pgRepository struct {
-	db                   *gorm.DB // Database connection
-	keywordScoreMu       sync.Mutex
-	keywordScoreFunction string
-	keywordDialect       keywordDialect
+	db               *gorm.DB // Database connection
+	keywordDialectMu sync.Mutex
+	keywordDialect   keywordDialect
 
 	// autoIndex is whether ensureHNSWIndex may build indexes at all
 	// (AUTO_MIGRATE != false).
@@ -47,45 +46,6 @@ func NewPostgresRetrieveEngineRepository(db *gorm.DB) interfaces.RetrieveEngineR
 	repo := &pgRepository{db: db, autoIndex: autoHNSWIndexEnabled()}
 	repo.buildHNSWIndex = repo.buildHNSWIndexInBackground
 	return repo
-}
-
-// keywordScoreFunctionSQL only selects fixed, schema-qualified function names.
-// Some PolarDB pg_search builds expose pgsearch.score instead of paradedb.score.
-const keywordScoreFunctionSQL = `SELECT n.nspname || '.score' AS score_function
-FROM pg_catalog.pg_proc p
-JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-WHERE n.nspname IN ('paradedb', 'pgsearch')
-  AND p.proname = 'score' AND p.prokind = 'f' AND p.pronargs = 1
-  AND p.proargtypes[0] = 'pg_catalog.anyelement'::regtype
-  AND p.prorettype = 'pg_catalog.float4'::regtype
-ORDER BY CASE n.nspname WHEN 'paradedb' THEN 0 ELSE 1 END
-LIMIT 1`
-
-// resolveKeywordScoreFunction probes lazily so vector-only stores remain usable.
-// Cache successes per repository/database; transient failures can be retried.
-// The pg_search branch of probeKeywordDialect reuses probeScoreFunction while
-// holding the same mutex.
-func (g *pgRepository) resolveKeywordScoreFunction(ctx context.Context) (string, error) {
-	g.keywordScoreMu.Lock()
-	defer g.keywordScoreMu.Unlock()
-	return g.probeScoreFunction(ctx)
-}
-
-// probeScoreFunction expects keywordScoreMu to be held by the caller.
-func (g *pgRepository) probeScoreFunction(ctx context.Context) (string, error) {
-	if g.keywordScoreFunction != "" {
-		return g.keywordScoreFunction, nil
-	}
-	var row struct{ ScoreFunction string }
-	if err := g.db.WithContext(ctx).Raw(keywordScoreFunctionSQL).Scan(&row).Error; err != nil {
-		return "", fmt.Errorf("detect PostgreSQL keyword score function: %w", err)
-	}
-	if row.ScoreFunction != "paradedb.score" && row.ScoreFunction != "pgsearch.score" {
-		return "", errors.New("PostgreSQL keyword retrieval requires paradedb.score(anyelement) or " +
-			"pgsearch.score(anyelement); check pg_search extension compatibility")
-	}
-	g.keywordScoreFunction = row.ScoreFunction
-	return g.keywordScoreFunction, nil
 }
 
 // EngineType returns the retriever engine type (PostgreSQL)

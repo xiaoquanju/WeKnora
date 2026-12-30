@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"regexp"
-	"sync"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -32,12 +31,15 @@ func newKeywordTestRepository(t *testing.T) (*pgRepository, sqlmock.Sqlmock) {
 	return repo, mock
 }
 
-// expectPGSearchDialect feeds the two catalog probes used by the ParadeDB branch.
+// dialectRow is the single catalog row probeKeywordDialect reads.
+func dialectRow(scoreFunction any, hasToBM25Query, hasBM25Index bool) *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"score_function", "has_to_bm25query", "has_bm25_index"}).
+		AddRow(scoreFunction, hasToBM25Query, hasBM25Index)
+}
+
+// expectPGSearchDialect feeds the catalog probe for the ParadeDB branch.
 func expectPGSearchDialect(mock sqlmock.Sqlmock, scoreFunction string) {
-	mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"extname", "extversion"}).AddRow("pg_search", "0.25.11"))
-	mock.ExpectQuery(regexp.QuoteMeta(keywordScoreFunctionSQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"score_function"}).AddRow(scoreFunction))
+	mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL)).WillReturnRows(dialectRow(scoreFunction, false, false))
 }
 
 // Exercise the actual query path for both backends, including scope filters,
@@ -79,25 +81,17 @@ func TestKeywordsRetrieveScoreFunctionCompatibility(t *testing.T) {
 
 func TestKeywordDialectDetectionFailuresDoNotPoisonCache(t *testing.T) {
 	cause := errors.New("catalog unavailable")
-	for _, kind := range []string{"no_dialect", "unexpected_score_function", "database_error", "missing_to_bm25query"} {
+	for _, kind := range []string{"no_dialect", "database_error", "missing_bm25_index"} {
 		t.Run(kind, func(t *testing.T) {
 			repo, mock := newKeywordTestRepository(t)
-			extProbe := mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL))
+			probe := mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL))
 			switch kind {
 			case "no_dialect":
-				extProbe.WillReturnRows(sqlmock.NewRows([]string{"extname", "extversion"}))
+				probe.WillReturnRows(dialectRow(nil, false, false))
 			case "database_error":
-				extProbe.WillReturnError(cause)
-			case "missing_to_bm25query":
-				extProbe.WillReturnRows(sqlmock.NewRows([]string{"extname", "extversion"}).
-					AddRow("pg_textsearch", "1.3.1"))
-				mock.ExpectQuery(regexp.QuoteMeta(toBM25QuerySQL)).
-					WillReturnRows(sqlmock.NewRows([]string{"present"}))
-			default:
-				extProbe.WillReturnRows(sqlmock.NewRows([]string{"extname", "extversion"}).
-					AddRow("pg_search", "0.25.11"))
-				mock.ExpectQuery(regexp.QuoteMeta(keywordScoreFunctionSQL)).
-					WillReturnRows(sqlmock.NewRows([]string{"score_function"}).AddRow("untrusted.score"))
+				probe.WillReturnError(cause)
+			case "missing_bm25_index":
+				probe.WillReturnRows(dialectRow(nil, true, false))
 			}
 			results, err := repo.KeywordsRetrieve(context.Background(), types.RetrieveParams{Query: "关键词测试", TopK: 5})
 			require.Nil(t, results)
@@ -106,10 +100,8 @@ func TestKeywordDialectDetectionFailuresDoNotPoisonCache(t *testing.T) {
 				require.ErrorIs(t, err, cause)
 			case "no_dialect":
 				require.ErrorContains(t, err, "requires pg_search or pg_textsearch BM25 support")
-			case "missing_to_bm25query":
-				require.ErrorContains(t, err, "to_bm25query(text, text)")
-			default:
-				require.ErrorContains(t, err, "check pg_search extension compatibility")
+			case "missing_bm25_index":
+				require.ErrorContains(t, err, "BM25 index embeddings_search_idx is missing")
 			}
 
 			// A failed probe must not be cached: the next call probes again.
@@ -119,43 +111,6 @@ func TestKeywordDialectDetectionFailuresDoNotPoisonCache(t *testing.T) {
 			require.Equal(t, "pg_search", dialect.name())
 		})
 	}
-}
-
-func TestKeywordScoreDetectionConcurrentAndPerRepository(t *testing.T) {
-	repo, mock := newKeywordTestRepository(t)
-	mock.ExpectQuery(regexp.QuoteMeta(keywordScoreFunctionSQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"score_function"}).AddRow("paradedb.score"))
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Go(func() {
-			function, err := repo.resolveKeywordScoreFunction(context.Background())
-			if err != nil || function != "paradedb.score" {
-				t.Errorf("resolve score function = %q, %v", function, err)
-			}
-		})
-	}
-	wg.Wait()
-	other, otherMock := newKeywordTestRepository(t)
-	otherMock.ExpectQuery(regexp.QuoteMeta(keywordScoreFunctionSQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"score_function"}).AddRow("pgsearch.score"))
-	function, err := other.resolveKeywordScoreFunction(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, "pgsearch.score", function)
-}
-
-func TestKeywordScoreDetectionCanceledContextCanRetry(t *testing.T) {
-	repo, mock := newKeywordTestRepository(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	// A canceled caller must not cache a failed detection or block later calls.
-	_, err := repo.resolveKeywordScoreFunction(ctx)
-	require.ErrorIs(t, err, context.Canceled)
-	mock.ExpectQuery(regexp.QuoteMeta(keywordScoreFunctionSQL)).
-		WillReturnRows(sqlmock.NewRows([]string{"score_function"}).AddRow("paradedb.score"))
-	function, err := repo.resolveKeywordScoreFunction(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, "paradedb.score", function)
 }
 
 func TestKeywordsRetrieveQueryFailurePreservesResolvedFunction(t *testing.T) {
@@ -188,7 +143,7 @@ func TestVectorRetrieveDoesNotRequireKeywordScoreFunction(t *testing.T) {
 			repo, mock := newKeywordTestRepository(t)
 			if keywordFailed {
 				mock.ExpectQuery(regexp.QuoteMeta(keywordDialectSQL)).
-					WillReturnRows(sqlmock.NewRows([]string{"extname", "extversion"}))
+					WillReturnRows(dialectRow(nil, false, false))
 				_, err := repo.KeywordsRetrieve(context.Background(), types.RetrieveParams{Query: "关键词测试", TopK: 5})
 				require.Error(t, err)
 			}
