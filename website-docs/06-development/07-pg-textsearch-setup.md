@@ -80,7 +80,7 @@ COMMENT ON TEXT SEARCH CONFIGURATION public.weknora_bm25
 
 隔离空间绑定数据库后，能力位为 `has_vector=true`、`bm25_dialect=pg_textsearch`、`has_bm25_index=true`、`schema_version` 等于当前数据面迁移版本，`retriever_ready=true`。
 
-主库启动时会探测一次 BM25 能力：既没有 `pg_search` 也没有可用的 `pg_textsearch` 索引时打 ERROR 日志，关键词与混合检索在修好之前都会失败。方言探测失败、零分行挤占 TopK 的排查顺序见[故障排查](../01-getting-started/05-troubleshooting.md#pg_textsearch-方言探测失败与排序分数不一致)。
+主库启动时会探测一次 BM25 能力：既没有 `pg_search` 也没有可用的 `pg_textsearch` 索引时打 ERROR 日志，关键词与混合检索在修好之前都会失败。方言探测失败、零分行挤占 TopK 的排查顺序见[故障排查](../01-getting-started/05-troubleshooting.md#pg-textsearch-方言-探测失败与排序-分数不一致)。
 
 ## 边界
 

@@ -148,7 +148,7 @@ type ConnectionConfig struct {
 	// Postgres
 	UseDefaultConnection bool `yaml:"use_default_connection" json:"use_default_connection,omitempty"`
 	// SSLMode is the libpq sslmode for a dedicated knowledge data plane PG.
-	// Ignored by vector stores; empty falls back to DB_SSLMODE semantics.
+	// Ignored by vector stores; empty means "require".
 	SSLMode string `yaml:"ssl_mode" json:"ssl_mode,omitempty"`
 	// Doris: HTTP port for Stream Load API (FE default 8030).
 	// Addr is reused for the MySQL protocol "host:9030"; HTTPPort + the host of Addr

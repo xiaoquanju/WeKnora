@@ -46,7 +46,8 @@
 import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MessagePlugin, type FormInstanceFunctions, type FormRule } from 'tdesign-vue-next'
-import { createTenant, type KnowledgeDataPlaneMode, type TenantInfo } from '@/api/tenant'
+import { createTenant, type TenantInfo } from '@/api/tenant'
+import type { KnowledgeDataPlaneMode } from '@/api/auth'
 
 const props = defineProps<{
   visible: boolean
