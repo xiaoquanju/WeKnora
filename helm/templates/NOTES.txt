@@ -65,14 +65,11 @@ Components deployed:
   - Redis ({{ include "weknora.redis.image" . }})
 {{- end }}
 
-{{- if or .Values.minio.enabled .Values.neo4j.enabled .Values.qdrant.enabled }}
+{{- if or .Values.minio.enabled .Values.qdrant.enabled }}
 
 Optional components enabled:
 {{- if .Values.minio.enabled }}
   - MinIO (S3-compatible storage)
-{{- end }}
-{{- if .Values.neo4j.enabled }}
-  - Neo4j (Knowledge Graph)
 {{- end }}
 {{- if .Values.qdrant.enabled }}
   - Qdrant (Vector Database)
@@ -95,28 +92,6 @@ Supported LLM backends:
   - Ollama (local)
   - OpenAI API compatible endpoints
   - Qwen, DeepSeek, and other Chinese LLMs
-
-{{- if .Values.neo4j.enabled }}
-
---------------------------------------------------------------------------------
-  GRAPHRAG (KNOWLEDGE GRAPH)
---------------------------------------------------------------------------------
-
-Neo4j is enabled for GraphRAG feature.
-
-To use GraphRAG, enable Neo4j. NEO4J_ENABLE is the sole graph switch and is
-injected automatically when neo4j.enabled=true (no need to set ENABLE_GRAPH_RAG,
-which is deprecated and no longer read by the app):
-
-  helm upgrade {{ .Release.Name }} ./helm \
-    --set neo4j.enabled=true \
-    --set neo4j.password=<your-secure-password>
-
-Access Neo4j Browser:
-  kubectl port-forward svc/{{ include "weknora.serviceName" (dict "component" "neo4j" "context" .) }} -n {{ .Release.Namespace }} 7474:7474 7687:7687
-  # Open: http://localhost:7474
-
-{{- end }}
 
 --------------------------------------------------------------------------------
   DOCUMENTATION

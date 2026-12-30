@@ -31,7 +31,7 @@ WeKnora 采用"主服务 + 前端 + 文档解析微服务"的三进程核心架�
 | 服务 | profile | 用途 |
 | --- | --- | --- |
 | `searxng`（+ 一次性 `searxng-init`） | `searxng` / `full` | 自托管元搜索引擎，为 Agent 提供 Web Search（默认绑定 `127.0.0.1:8888`） |
-| `neo4j` | `neo4j` / `full` | 知识图谱存储（GraphRAG），开关为 `NEO4J_ENABLE`，Bolt 协议 `7687` |
+| 知识图谱 | 无独立服务 | 图数据存于知识数据面 PostgreSQL，开关为 `GRAPH_BACKEND=postgres` |
 | `minio` | `minio` / `full` | 对象存储（`STORAGE_TYPE=minio`） |
 | `qdrant` / `milvus` / `weaviate` | 各自同名 profile | 独立向量库（`RETRIEVE_DRIVER` 切换） |
 | `doris-fe` + `doris-be` | `doris` | Apache Doris 4.1 检索引擎（FE MySQL 9030 / FE HTTP 8030 Stream Load / BE 8040） |
@@ -67,7 +67,7 @@ WeKnora 采用"主服务 + 前端 + 文档解析微服务"的三进程核心架�
 | gRPC | `google.golang.org/grpc` v1.81.0 | 调用 docreader |
 | LLM 接入 | 自研协议层 `internal/models/api`（OpenAI / Anthropic / Gemini / DashScope 等线格式各一个包）、Ollama、腾讯云 LKE SDK 等 | 31 家厂商由 `internal/models/providers` 声明，见[模型管理](../03-features/06-models.md) |
 | 向量/检索 | pgvector、ES v7/v8、OpenSearch、Qdrant、Milvus、Weaviate、Doris、腾讯 VectorDB、sqlite-vec | 由 `RETRIEVE_DRIVER` 与 `vector_stores` 表动态装配 |
-| 知识图谱 | `neo4j-go-driver/v6` | 可选 |
+
 | 数据分析 | 结构化表格查询、DuckDB（`duckdb-go/v2`） | Agent 和问答管道的表格分析 |
 | 协程池 | `panjf2000/ants/v2` | 文档处理并发池（`CONCURRENCY_POOL_SIZE`） |
 | MCP | `mark3labs/mcp-go` v1.1.1 | Agent 外接 MCP 工具（含 OAuth） |
@@ -85,7 +85,7 @@ WeKnora 采用"主服务 + 前端 + 文档解析微服务"的三进程核心架�
 | `app` → `docreader` | **gRPC**（默认 `docreader:50051`，`DOCREADER_TRANSPORT=grpc`，支持 TLS/mTLS 与 `GRPC_AUTH_TOKEN`） | proto 定义在 `docreader/proto/`；大文件走流式 `ReadStream` |
 | `app` → `postgres` | PostgreSQL wire（GORM/pgx） | 业务数据 + BM25 + pgvector |
 | `app` ↔ `redis` | RESP（支持 TLS） | ① Asynq 任务队列（文档解析/富化/Wiki/记忆等任务）；② SSE 流断线续传的 Stream Manager（`STREAM_MANAGER_TYPE`）；③ `system_settings` 变更 Pub/Sub；④ Embed 渠道限流；⑤ 分布式 per-model 并发信号量 |
-| `app` → `neo4j` | Bolt（`bolt://neo4j:7687`） | GraphRAG 实体/关系存取 |
+
 | `app` → `searxng` / Web 搜索 provider | HTTP | SSRF 白名单校验（`SSRF_WHITELIST_EXTRA` 默认放行 compose 内 `searxng,qdrant,milvus,weaviate,doris-fe,doris-be,minio`；开启 `SSRF_DNS_WHITELIST_ONLY` 后只允许白名单出站） |
 | `app` → 向量库/对象存储/LLM 提供商 | 各自 SDK（HTTP/gRPC/MySQL 协议） | Doris 走 MySQL 协议 + Stream Load HTTP |
 | `app` → 沙箱后端 | Docker Engine API / Cube/E2B 控制面与数据面 | 会话执行、技能安装与文件产物；按空间沙箱配置选择 |
@@ -115,7 +115,6 @@ graph LR
         SBX["Docker 会话沙箱 (默认关闭)"]
         subgraph Optional["可选 profile"]
             SX["searxng (联网搜索)"]
-            NEO[("neo4j (知识图谱)")]
             VDB[("qdrant / milvus / weaviate / doris")]
             MINIO[("minio (对象存储)")]
             LF["langfuse 可观测栈"]
@@ -138,7 +137,6 @@ graph LR
     APP -->|"Docker Engine API"| SBX
     APP -->|"控制面 / 数据面"| REMOTE
     APP -->|"HTTP"| SX
-    APP -->|"Bolt"| NEO
     APP -->|"SDK"| VDB
     APP -->|"S3 API"| MINIO
     APP -->|"HTTPS"| EXT

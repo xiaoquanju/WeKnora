@@ -204,6 +204,12 @@ jobs:
           WEKNORA_MEMORY_TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=pg dbname=weknora_memory_test sslmode=disable
           WEKNORA_TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=pg dbname=weknora_task_progress_test sslmode=disable
           WEKNORA_RETRIEVER_TEST_POSTGRES_DSN: postgres://postgres:pg@127.0.0.1:5432/weknora_retriever_test?sslmode=disable
+          # Opt-in pg_textsearch integration coverage. No CI service is added
+          # yet: the pg_textsearch image needs shared_preload_libraries and is
+          # still an open item (pg-textsearch-multilingual.md §10). Set these repository variables
+          # to a disposable PG17 with pg_textsearch preloaded to enable them.
+          WEKNORA_RETRIEVER_TEST_PGTEXTSEARCH_DSN: ${{ vars.WEKNORA_RETRIEVER_TEST_PGTEXTSEARCH_DSN }}
+          WEKNORA_DATAPLANE_TEST_PGTEXTSEARCH_URL: ${{ vars.WEKNORA_DATAPLANE_TEST_PGTEXTSEARCH_URL }}
           WEKNORA_TEST_REDIS_ADDR: 127.0.0.1:6379
           WEKNORA_REQUIRE_INTEGRATION: "1"
         run: |

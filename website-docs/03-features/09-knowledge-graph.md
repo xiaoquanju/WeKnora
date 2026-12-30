@@ -2,28 +2,28 @@
 
 知识图谱在文档入库时提取实体与关系，并在问答时沿关联关系检索更多相关片段。它可与向量和关键词检索共同使用，为回答补充关系上下文。
 
-该功能适用于人物、组织、产品或条款之间关系较多的资料。启用后会增加入库阶段的模型调用，并需要部署 Neo4j。
+该功能适用于人物、组织、产品或条款之间关系较多的资料。启用后会增加入库阶段的模型调用。
 
-图谱存储使用 Neo4j，并依赖 APOC 插件。
+图谱数据与知识数据存在同一个 PostgreSQL 平面，不需要额外部署图数据库或安装扩展。
 
 ## 开启配置
 
 图谱功能需要**两级开关**同时满足：
 
-### 全局开关：Neo4j 环境变量 {#_1-全局开关-neo4j-环境变量}
+### 全局开关：GRAPH_BACKEND {#_1-全局开关-graph-backend}
 
-`NEO4J_ENABLE` 是知识图谱的唯一全局开关（`docker-compose.yml` 注释明确：`ENABLE_GRAPH_RAG` 自 v0.1.6 起已被 `NEO4J_ENABLE` 取代，Go 主应用不再读取）。
+`GRAPH_BACKEND=postgres` 是知识图谱的唯一全局开关（`internal/types/graph_backend.go` 的 `GraphEnabled()`；缺省或 `none` 关闭）。任务入队、检索管线与系统信息都读取它。
 
 | 名称 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `NEO4J_ENABLE` | string | 空（关闭） | 置为 `true` 启用图谱；`internal/container/container.go` 的 `initNeo4jClient` 与任务入队 / 检索管线都会检查它 |
-| `NEO4J_URI` | string | `bolt://neo4j:7687` | Neo4j 连接地址 |
-| `NEO4J_USERNAME` | string | `neo4j` | 用户名 |
-| `NEO4J_PASSWORD` | string | `password` | 密码 |
+| `GRAPH_BACKEND` | string | `none`（关闭） | `postgres` 启用图谱；无需连接地址或凭据 |
 
-`initNeo4jClient` 启动时最多重试 30 次（间隔 2s）建立并验证连接；未启用时返回 `nil` driver，此时原有构建、删除及内部 `SearchNode` 路径降级为 no-op（日志 `NOT SUPPORT RETRIEVE GRAPH`）。独立公共查询接口则明确返回 503，不把未配置后端伪装成“没有匹配”。`GET /system` 信息接口通过 `getGraphDatabaseEngine()` 报告 `"Neo4j"` 或 `"Not Enabled"`（`internal/handler/system.go`）。
+图数据存放在**空间的知识数据面 PostgreSQL**：
 
-docker-compose 的 `neo4j` 服务预装 APOC：`NEO4JLABS_PLUGINS=["apoc"]`（图谱写入依赖 `apoc.merge.node` / `apoc.merge.relationship`，删除依赖 `apoc.periodic.iterate`）。
+- 共享空间（`knowledge_data_plane_mode=shared`）：图谱表在控制面主库，按 `tenant_id` / `knowledge_base_id` 逻辑隔离；
+- 隔离空间（`dedicated`）：图谱表在该空间自己的独立 PG，物理隔离，与 `chunks` / `embeddings` 同库同事务。
+
+仓库实现 `internal/application/repository/retriever/postgresgraph/repository.go` 每次调用通过 `DataPlaneRouter.ForKnowledgeBase(ctx, kbID)` 选平面；路由失败时**返回错误而不回落主库**。`graph_nodes` / `graph_edges` 由 `migrations/versioned/000151_pg_graph.up.sql` 与 `migrations/dataplane/000005_pg_graph.up.sql` 建立，两条链列集合必须一致；独立库需应用 `000005` 后才满足 `dataPlaneSchemaVersion=5` 的能力门槛。未启用时构建、删除与内部 `SearchNode` 降级为 no-op，独立公共查询接口返回 503。`GET /system` 信息接口通过 `getGraphDatabaseEngine()` 报告 `"PostgreSQL"` 或 `"Not Enabled"`（`internal/handler/system.go`）。
 
 ### 知识库级开关：IndexingStrategy + ExtractConfig {#_2-知识库级开关-indexingstrategy-extractconfig}
 
@@ -67,8 +67,8 @@ func (kb *KnowledgeBase) IsGraphEnabled() bool {
 
 ```go
 func NewChunkExtractTask(...) (bool, error) {
-    if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
-        logger.Warn(ctx, "NEO4J is not enabled, skip chunk extract task")
+    if !types.GraphEnabled() {
+        logger.Warn(ctx, "graph backend is not enabled, skip chunk extract task")
         return false, nil
     }
     ...
@@ -101,39 +101,33 @@ type GraphRelation struct {
 }
 ```
 
-4. 为每个节点回填 `node.Chunks = []string{chunk.ID}`，然后 `graphEngine.AddGraph(ctx, NameSpace{KnowledgeBase, Knowledge}, ...)` 写入 Neo4j。
+4. 为每个节点回填 `node.Chunks = []string{chunk.ID}`，然后 `graphEngine.AddGraph(ctx, NameSpace{KnowledgeBase, Knowledge}, ...)` 写入该空间的知识数据面 PG。
 5. 全程有 SpanTracker 追踪（`postprocess.graph.chunk[i]` 子 span，记录 nodes/relations 数量与样例）。
 
-### 存储后端：Neo4j
+### 存储后端：PG 图对象
 
-`internal/application/repository/retriever/neo4j/repository.go` 实现 `interfaces.RetrieveGraphRepository`（`AddGraph` / `DelGraph` / `SearchNode`）：
+`internal/application/repository/retriever/postgresgraph/repository.go` 同时实现 `interfaces.RetrieveGraphRepository`（`AddGraph` / `DelGraph` / `SearchNode`）与 `interfaces.GraphSearchRepository`（`SearchGraph`）：
 
-- **命名空间即标签**：`NameSpace{KnowledgeBase, Knowledge}` 映射为节点标签 `ENTITY<kb_id>`、`ENTITY<knowledge_id>`（连字符替换为下划线），节点属性含 `name`、`kg`（knowledge_id）、`attributes`、`chunks`。
-- 写入用 APOC 幂等合并，同名实体的 `chunks` 做并集：
-
-```cypher
-UNWIND $data AS row
-CALL apoc.merge.node(row.labels, {name: row.name, kg: row.knowledge_id}, row.props, {}) YIELD node
-SET node.chunks = apoc.coll.union(node.chunks, row.chunks)
-```
-
-- 删除知识 / 知识库时（`knowledge_delete.go`、`knowledgebase.go`）调用 `DelGraph`，用 `apoc.periodic.iterate` 按 1000 批并行删边删点。
+- **命名空间即列**：`NameSpace{KnowledgeBase, Knowledge}` 映射为 `graph_nodes` / `graph_edges` 的 `tenant_id`、`knowledge_base_id`、`knowledge_id` 列；实体名在 `name`，属性与来源分块以 JSON 文本存在 `attributes_json` / `chunks_json`。实体 ID 由 `(tenant, kb, knowledge, name)` 的 sha256 生成，重建图不改变公共 ID。`pg_trgm`（现有扩展）为 `name` 提供 GIN 索引。
+- 写入是按 ID 排序后的 `INSERT ... ON CONFLICT DO UPDATE`，同名实体的 `chunks` 在应用层取并集，固定锁序避免并发 chunk 抽取互相死锁。
+- 删除知识 / 知识库时（`knowledge_delete.go`、`knowledgebase.go`）调用 `DelGraph`，在同一平面事务中先删边再删点。
 - `SearchNode` 的查询有两道上限，防止一个很短或很常见的实体名拉回整张图：
-  - 只有至少有一条关系的实体才能作为展开起点，最多 200 个种子实体；排序为名称完全匹配优先，其次名称较短者，再按字母序；
-  - 返回的（实体, 关系）行最多 2000 条，并沿用同样的排序，截断时保留排名靠前的种子的邻域。触达行数上限时记录 Warn 日志，提示结果已被截断。
+  - 只有至少有一条关系的实体才能作为展开起点，最多 200 个种子实体；按名称长度、名称、ID 稳定排序；
+  - 返回的（实体, 关系）行最多 2000 条，按端点 ID 与关系类型稳定排序；触达上限时通过 `TruncationReasons` 标记截断。
+- 实体名匹配是**区分大小写的子串**：`LIKE` 借 `pg_trgm` 做候选召回，再用 `strpos()` 精确复核（`GraphSearchRequest` 契约明确区分大小写）。
 
 ## 检索时的图谱增强（GraphRAG）
 
 传统聊天管线（`internal/application/service/chat_pipeline`）中有两个插件：
 
-1. **PluginExtractEntity**（`extract_entity.go`，挂在 `QUERY_UNDERSTAND` 事件）：`NEO4J_ENABLE=true` 时，先筛出 `ExtractConfig.Enabled` 的知识库（存入 `chatManage.EntityKBIDs` / `EntityKnowledge`），再用 `ExtractManager.ExtractEntity` 模板 + Chat 模型从**用户查询**里抽取实体名，存入 `chatManage.Entity`。
-2. **PluginSearchEntity**（`search_entity.go`，挂在 `ENTITY_SEARCH` 事件）：对每个启用图谱的知识库 / 文件并行调用 `graphRepo.SearchNode`——Cypher 用 `n.name CONTAINS nodeText` 模糊匹配实体并返回一跳邻居与关系，合并为 `chatManage.GraphResult`（查询上限见下文）；随后 `filterSeenChunk` 取出图谱节点携带的 `chunks`（去掉向量检索已命中的），从 `chunkRepo` 拉取原文并转换为 `SearchResult` 并入候选集，实现"实体 → 关联 chunk"的图谱补充召回。
+1. **PluginExtractEntity**（`extract_entity.go`，挂在 `QUERY_UNDERSTAND` 事件）：`GRAPH_BACKEND=postgres` 时，先筛出 `ExtractConfig.Enabled` 的知识库（存入 `chatManage.EntityKBIDs` / `EntityKnowledge`），再用 `ExtractManager.ExtractEntity` 模板 + Chat 模型从**用户查询**里抽取实体名，存入 `chatManage.Entity`。
+2. **PluginSearchEntity**（`search_entity.go`，挂在 `ENTITY_SEARCH` 事件）：对每个启用图谱的知识库 / 文件并行调用 `graphRepo.SearchNode`——以区分大小写的名称子串匹配实体并返回一跳邻居与关系，合并为 `chatManage.GraphResult`（查询上限见下文）；随后 `filterSeenChunk` 取出图谱节点携带的 `chunks`（去掉向量检索已命中的），从 `chunkRepo` 拉取原文并转换为 `SearchResult` 并入候选集，实现"实体 → 关联 chunk"的图谱补充召回。
 
 Agent 模式则提供 `query_knowledge_graph` 工具（`internal/agent/tools/query_knowledge_graph.go`）：校验各知识库是否配置了图谱（`ExtractConfig.Nodes/Relations` 非空），并发对多库执行检索、按 chunk 去重排序，输出中附带各库的图谱配置状态（实体类型 / 关系类型清单）；未配置图谱的库回落为普通混合检索结果。该工具的能力要求是 `all_of: [graph]`，并且只有当 Agent 作用域内存在启用图谱的知识库时才会提供给模型——`agent_service.go` 装配工具白名单时会把它从没有图谱库的作用域中移除，避免模型反复调用一个只能返回退化结果的工具。
 
 ## 独立 JSON 查询
 
-外部应用可使用 `POST /api/v1/knowledge-bases/{id}/graph-search`，按区分大小写的实体名子串读取实体、定向关系及有效来源分块。它是单 KB 的只读接口，不调用模型、不修改默认问答/检索管线，亦不是可执行任意 Cypher 的入口。
+外部应用可使用 `POST /api/v1/knowledge-bases/{id}/graph-search`，按区分大小写的实体名子串读取实体、定向关系及有效来源分块。它是单 KB 的只读接口，不调用模型、不修改默认问答/检索管线，亦不是可执行任意图查询语言的入口。
 
 该接口使用独立的有界读取契约：保留无关系实体，返回结果/候选/字段截断标记，并在输出属性与关系前验证完整来源。删除或禁用任一引用分块会使相关实体与关系被保守省略。权限、请求参数、响应字段和上限见 [graph-search API](../04-api/02-api-knowledge.md#graph-search)。
 
@@ -143,7 +137,7 @@ Agent 模式则提供 `query_knowledge_graph` 工具（`internal/agent/tools/que
 
 ```mermaid
 flowchart TD
-    A["文档解析完成<br/>(knowledge_post_process)"] --> B{"kb.IsGraphEnabled() 且<br/>NEO4J_ENABLE=true?"}
+    A["文档解析完成<br/>(knowledge_post_process)"] --> B{"kb.IsGraphEnabled() 且<br/>GRAPH_BACKEND=postgres?"}
     B -->|"否"| Z["跳过图谱抽取"]
     B -->|"是"| C["selectGraphChunks 选输入<br/>逐 chunk 入队<br/>asynq QueueGraph / TypeChunkExtract<br/>(MaxRetry=3, Timeout=30m)"]
     C --> D["ChunkExtractService.Handle"]
@@ -151,7 +145,7 @@ flowchart TD
     E --> F["Chat 模型抽取<br/>(temp 0.3, 关闭 thinking)"]
     F --> G["ParseGraph 解析为 GraphData<br/>(nodes: name/attributes, relations: node1/type/node2)"]
     G --> H["节点回填 chunks=[chunk.ID]"]
-    H --> I["Neo4jRepository.AddGraph<br/>apoc.merge.node / apoc.merge.relationship<br/>标签 = ENTITY+kb_id : ENTITY+knowledge_id"]
+    H --> I["postgresgraph.AddGraph<br/>经 DataPlaneRouter 选平面<br/>graph_nodes / graph_edges UPSERT"]
     I --> J["FinalizeSubtask 释放<br/>pending_subtasks_count"]
 ```
 
@@ -160,11 +154,11 @@ flowchart TD
 ```mermaid
 flowchart TD
     Q["用户查询"] --> U["QUERY_UNDERSTAND:<br/>PluginExtractEntity"]
-    U --> U1{"NEO4J_ENABLE 且存在<br/>ExtractConfig.Enabled 的知识库?"}
+    U --> U1{"GRAPH_BACKEND=postgres 且存在<br/>ExtractConfig.Enabled 的知识库?"}
     U1 -->|"否"| SKIP["跳过, 走常规检索"]
     U1 -->|"是"| U2["LLM 从查询抽取实体名<br/>(ExtractManager.ExtractEntity 模板)"]
     U2 --> S["ENTITY_SEARCH:<br/>PluginSearchEntity"]
-    S --> S1["按知识库/文件并行<br/>Neo4j SearchNode<br/>(name CONTAINS entity, 返回一跳邻居,<br/>种子 ≤200, 行 ≤2000)"]
+    S --> S1["按知识库/文件并行<br/>PG 图对象 SearchNode<br/>(区分大小写的名称子串, 返回一跳邻居,<br/>种子 ≤200, 行 ≤2000)"]
     S1 --> S2["合并 GraphResult<br/>(nodes + relations)"]
     S2 --> S3["filterSeenChunk:<br/>取节点 chunks, 去掉已命中的"]
     S3 --> S4["chunkRepo 拉取原文<br/>转为 SearchResult 并入候选集"]

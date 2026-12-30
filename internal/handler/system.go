@@ -30,7 +30,6 @@ import (
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
-	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
 )
 
 type runtimeKnowledgeCanceller interface {
@@ -41,7 +40,6 @@ type runtimeKnowledgeCanceller interface {
 type SystemHandler struct {
 	documentProgress *service.DocumentProgressService
 	cfg              *config.Config
-	neo4jDriver      neo4j.Driver
 	documentReader   interfaces.DocumentReader
 	tenantSvc        interfaces.TenantService
 	userSvc          interfaces.UserService
@@ -73,7 +71,6 @@ type SystemHandler struct {
 
 // NewSystemHandler creates a new system handler
 func NewSystemHandler(cfg *config.Config,
-	neo4jDriver neo4j.Driver,
 	documentReader interfaces.DocumentReader,
 	tenantSvc interfaces.TenantService,
 	userSvc interfaces.UserService,
@@ -90,7 +87,6 @@ func NewSystemHandler(cfg *config.Config,
 	return &SystemHandler{
 		documentProgress:   documentProgress,
 		cfg:                cfg,
-		neo4jDriver:        neo4jDriver,
 		documentReader:     documentReader,
 		tenantSvc:          tenantSvc,
 		userSvc:            userSvc,
@@ -337,7 +333,7 @@ func (h *SystemHandler) GetSystemInfo(c *gin.Context) {
 	// Get vector store engine from config or RETRIEVE_DRIVER
 	vectorStoreEngine := h.getVectorStoreEngine()
 
-	// Get graph database engine from NEO4J_ENABLE
+	// Get graph database engine from GRAPH_BACKEND
 	graphDatabaseEngine := h.getGraphDatabaseEngine()
 
 	// Get MinIO enabled status
@@ -706,10 +702,10 @@ func (h *SystemHandler) getVectorStoreEngine() string {
 
 // getGraphDatabaseEngine returns the graph database engine name
 func (h *SystemHandler) getGraphDatabaseEngine() string {
-	if h.neo4jDriver == nil {
+	if !types.GraphEnabled() {
 		return "Not Enabled"
 	}
-	return "Neo4j"
+	return "PostgreSQL"
 }
 
 // supportsRetrieverType checks if a driver supports a specific retriever type

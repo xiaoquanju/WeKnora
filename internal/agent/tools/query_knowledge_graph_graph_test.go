@@ -87,7 +87,7 @@ func TestQueryKnowledgeGraph_QueriesTheGraph(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"Docker Kubernetes", "Kubernetes", "Docker"}, graphRepo.terms,
-		"terms keep case: Neo4j CONTAINS is case-sensitive")
+		"terms keep case: graph substring match is case-sensitive")
 	rows, ok := result.Data["results"].([]map[string]interface{})
 	require.True(t, ok)
 	ids := make([]interface{}, 0, len(rows))

@@ -177,7 +177,7 @@ func TestWikiIngestKeepsScannedPageOCR(t *testing.T) {
 }
 
 func TestKnowledgePostProcessGraphEnqueueSelection(t *testing.T) {
-	t.Setenv("NEO4J_ENABLE", "true")
+	t.Setenv("GRAPH_BACKEND", "postgres")
 
 	const knowledgeID = "knowledge-graph-ocr"
 	const kbID = "kb-graph"
@@ -242,22 +242,22 @@ func TestKnowledgePostProcessGraphEnqueueSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name, status string
 		failSecond   bool
-		neo4jOff     bool
+		graphOff     bool
 	}{
 		{"user cancelled", types.ParseStatusCancelled, false, false},
 		{"timeout with full handoff", types.ParseStatusFinalizing, false, false},
 		{"timeout with partial handoff", types.ParseStatusFinalizing, true, false},
-		{"timeout with NEO4J disabled skip", types.ParseStatusFinalizing, false, true},
+		{"timeout with graph backend disabled skip", types.ParseStatusFinalizing, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.neo4jOff {
-				t.Setenv("NEO4J_ENABLE", "false")
+			if tc.graphOff {
+				t.Setenv("GRAPH_BACKEND", "none")
 			}
 			ctx, cancel := context.WithCancel(types.WithTaskRetryMetadata(context.Background(), 3, 3))
 			defer cancel()
 			repo.knowledge.ParseStatus = types.ParseStatusProcessing
 			counter := &graphReleaseCounter{wikiEnqueueFailureKnowledgeRepo: repo}
-			queue := &cancelGraphQueue{failSecond: tc.failSecond, cancelOnSummary: tc.neo4jOff, cancel: func() {
+			queue := &cancelGraphQueue{failSecond: tc.failSecond, cancelOnSummary: tc.graphOff, cancel: func() {
 				repo.knowledge.ParseStatus = tc.status
 				cancel()
 			}}
@@ -269,8 +269,8 @@ func TestKnowledgePostProcessGraphEnqueueSelection(t *testing.T) {
 				require.Equal(t, 1, counter.released)
 				return
 			}
-			if tc.neo4jOff {
-				require.NoError(t, err, "intentional NEO4J skip must not fail the document on timeout")
+			if tc.graphOff {
+				require.NoError(t, err, "intentional graph backend skip must not fail the document on timeout")
 				require.Empty(t, queue.extractChunkIDs)
 				require.Equal(t, 2, counter.released)
 				return

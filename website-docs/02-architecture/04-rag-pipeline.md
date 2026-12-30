@@ -192,14 +192,14 @@ pipeline = types.NewPipelineBuilder().
 - 图片描述异步回写到 user 消息的 `Images[0].Caption`（供下一轮历史使用）。
 - 可用 `QueryUnderstandModelID` 为该阶段单独指定小模型，失败回退 `ChatModelID`。
 
-**PluginExtractEntity**（`extract_entity.go`）在链内层执行：仅当 `NEO4J_ENABLE=true`、本轮意图需要知识库检索（寒暄、闲聊等不调用）且检索范围内存在 `ExtractConfig.Enabled` 的知识库时，优先用改写后的查询，用 `config.ExtractManager.ExtractEntity` 模板（`graph_extraction.yaml`）调用 LLM 抽取查询实体，写入 `chatManage.Entity` / `EntityKBIDs` / `EntityKnowledge`，供 `ENTITY_SEARCH` 使用。
+**PluginExtractEntity**（`extract_entity.go`）在链内层执行：仅当 `GRAPH_BACKEND=postgres`、本轮意图需要知识库检索（寒暄、闲聊等不调用）且检索范围内存在 `ExtractConfig.Enabled` 的知识库时，优先用改写后的查询，用 `config.ExtractManager.ExtractEntity` 模板（`graph_extraction.yaml`）调用 LLM 抽取查询实体，写入 `chatManage.Entity` / `EntityKBIDs` / `EntityKnowledge`，供 `ENTITY_SEARCH` 使用。
 
 ### CHUNK_SEARCH_PARALLEL — 并行检索（chunk + 图谱实体） {#_3-3-chunk-search-parallel-—-并行检索-chunk-图谱实体}
 
 `search_parallel.go`。`NeedsRetrieval()` 为假直接跳过。否则将 `chatManage` `Clone()` 两份，用 `RunParallel` 并发执行：
 
 - `chunk_search`：内部（未注册的）`PluginSearch.OnEvent(CHUNK_SEARCH, ...)`；
-- `entity_search`：有实体时执行 `PluginSearchEntity.OnEvent(ENTITY_SEARCH, ...)`，在 Neo4j 中按 `NameSpace{KnowledgeBase, Knowledge}` 并行 `SearchNode`，将命中的图节点/关系转换为 SearchResult 并组装 `GraphResult`。分块与文档按 ID 查询（不限当前工作空间，组织共享知识库的图谱命中也能解析），只保留属于本轮检索范围内知识库、仍启用且文档存在的分块，最多 30 条；图谱命中没有检索分（`Score=0`），重排时用模型分代替。
+- `entity_search`：有实体时执行 `PluginSearchEntity.OnEvent(ENTITY_SEARCH, ...)`，在知识数据面 PG 中按 `NameSpace{KnowledgeBase, Knowledge}` 并行 `SearchNode`，将命中的图节点/关系转换为 SearchResult 并组装 `GraphResult`。分块与文档按 ID 查询（不限当前工作空间，组织共享知识库的图谱命中也能解析），只保留属于本轮检索范围内知识库、仍启用且文档存在的分块，最多 30 条；图谱命中没有检索分（`Score=0`），重排时用模型分代替。
 
 两路结果合并后 `removeDuplicateResults` 去重（按 chunk ID + 内容签名 `searchutil.BuildContentSignature`）。两路都空时返回 `ErrSearchNothing`。
 
@@ -308,13 +308,13 @@ flowchart TD
     PM --> P1["QUERY_UNDERSTAND"]
     P1 --> P1a["LLM 改写 + 意图分类 + 图片描述"]
     P1a --> INT{"NeedsRetrieval 判定"}
-    P1 --> P1b["ExtractEntity 图谱实体抽取 NEO4J_ENABLE"]
+    P1 --> P1b["ExtractEntity 图谱实体抽取 GRAPH_BACKEND"]
     INT -- "greeting / chitchat 等" --> P8
     INT -- "kb_search 等" --> P2["CHUNK_SEARCH_PARALLEL"]
     P2 --> P2a["chunk_search: 按 embedding 模型分组"]
     P2a --> P2b["整库目标合并一次 HybridSearch"]
     P2a --> P2c["标签/文档目标逐个检索"]
-    P2 --> P2d["entity_search: Neo4j SearchNode"]
+    P2 --> P2d["entity_search: PG 图对象 SearchNode"]
     P2 --> P2e["web search Provider"]
     P2b --> P2f["召回不足则本地查询扩展"]
     P2c --> P2f

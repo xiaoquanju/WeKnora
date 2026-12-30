@@ -85,11 +85,10 @@ func TestCleanupAlreadyCanceledContextStillRunsHooks(t *testing.T) {
 func TestInfrastructureCleanupHooksCloseRealResourcesInLIFOOrder(t *testing.T) {
 	cleaner := NewResourceCleaner()
 
-	// Nil clients (e.g. Lite mode without Redis/Neo4j) must be safe no-ops.
+	// Nil clients (e.g. Lite mode without Redis) must be safe no-ops.
 	registerDatabaseCleanup(nil, cleaner)
 	registerRedisCleanup(nil, cleaner)
 	registerDocReaderCleanup(nil, cleaner)
-	registerNeo4jCleanup(nil, cleaner)
 	registerStreamManagerCleanup(nil, cleaner)
 	registerDuckDBCleanup(nil, cleaner)
 	registerTaskEnqueuerCleanup(nil, cleaner)

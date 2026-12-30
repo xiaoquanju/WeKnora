@@ -88,7 +88,7 @@ curl -X POST "$BASE/api/v1/knowledge-bases/$KB_ID/graph-search" \
 响应：200 `{"success":true,"data":{...}}`。`data` 字段：
 
 - `knowledge_base_id`、`query`：本次作用域和规范化查询。
-- `entities`：`id`、`name`、`knowledge_id`、`attributes`、`source_chunk_ids`。ID 是不透明的文档实体身份，不暴露 Neo4j element ID；同名但不同文档的实体不会合并。名称/所属文档不变时，重建图存储不会改变公共 ID。
+- `entities`：`id`、`name`、`knowledge_id`、`attributes`、`source_chunk_ids`。ID 是不透明的文档实体身份，不暴露底层图元素 ID；同名但不同文档的实体不会合并。名称/所属文档不变时，重建图存储不会改变公共 ID。
 - `relationships`：`id`、`source_id`、`target_id`、`type`、`source_chunk_ids`。方向为存储方向，不随查询命中哪一端而反转；两端必须实际出现在 `entities`。来源列表是两端实体来源的并集，不表示每个分块都直接陈述该关系。
 - `source_chunks`：`id`、`knowledge_id`、`title`、`content`、`chunk_index`、`start_at`、`end_at`、`content_truncated`、`title_truncated`。正文最多 2000 字符，标题最多 512 字符；截断时保留原始位置字段，不伪装成完整正文。无匹配结果时三个列表均为 `[]`。
 - `meta`：`truncated`、`truncation_reasons` 和本次生效的三个上限。它不是全图总量统计，也不提供分页游标；需要更完整的结果时应缩小实体名范围。

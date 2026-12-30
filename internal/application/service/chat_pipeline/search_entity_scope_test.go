@@ -115,7 +115,7 @@ func (m *entityTargetChat) Chat(context.Context, []chat.Message, *chat.ChatOptio
 // Exercise extraction and search together: both stages must keep the same
 // normalized scope, even when legacy request IDs disagree with it.
 func TestEntityRetrievalUsesSearchTargets(t *testing.T) {
-	t.Setenv("NEO4J_ENABLE", "true")
+	t.Setenv("GRAPH_BACKEND", "postgres")
 	tests := []struct {
 		name       string
 		rawKBs     []string

@@ -106,7 +106,7 @@ func TestLiteEditionEndToEndSmoke(t *testing.T) {
 		"STREAM_MANAGER_TYPE=memory",
 		"JWT_SECRET=lite-smoke-jwt-secret-at-least-32-bytes!!",
 		"SYSTEM_AES_KEY=0123456789abcdef0123456789abcdef",
-		"NEO4J_ENABLE=false",
+		"GRAPH_BACKEND=none",
 		"WEKNORA_SANDBOX_MODE=disabled",
 		"ENABLE_GRAPH_RAG=false",
 		"DISABLE_REGISTRATION=false",
