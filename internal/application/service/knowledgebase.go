@@ -1278,17 +1278,12 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 			}
 		}
 
-		// Delete knowledge graph data
+		// Delete knowledge graph data: one namespace without a document
+		// removes every entity and relation of the knowledge base, including
+		// rows of documents that are already gone.
 		logger.Infof(ctx, "Deleting knowledge graph data")
-		namespaces := make([]types.NameSpace, 0, len(knowledgeList))
-		for _, knowledge := range knowledgeList {
-			namespaces = append(namespaces, types.NameSpace{
-				KnowledgeBase: knowledge.KnowledgeBaseID,
-				Knowledge:     knowledge.ID,
-			})
-		}
-		if s.graphEngine != nil && len(namespaces) > 0 {
-			if err := s.graphEngine.DelGraph(ctx, namespaces); err != nil {
+		if s.graphEngine != nil {
+			if err := s.graphEngine.DelGraph(ctx, []types.NameSpace{{KnowledgeBase: kbID}}); err != nil {
 				logger.Warnf(ctx, "Failed to delete knowledge graph: %v", err)
 			}
 		}

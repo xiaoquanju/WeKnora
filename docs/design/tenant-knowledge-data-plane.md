@@ -1,8 +1,9 @@
 # 空间级知识数据平面（Knowledge Data Plane）设计与实现
 
-- 状态：已实现（分支 `feature/dedicated-knowledge-dataplane`）
-- 日期：2026-12-25
-- 读法：第 1 节讲为什么要做；第 2 节讲做到什么程度、不做什么；第 3 节讲整体怎么做；第 4 节逐条记录关键取舍——当时面对什么问题、选了什么、为什么不选别的、付出什么代价；第 5 节是已知遗留，第 6 节是验收方式。
+- 状态：已实现（2026-12-30 修订）
+- 产品名：空间的「存储模式」——共享 / 隔离。代码里叫知识数据平面（`shared` / `dedicated`）。
+- 读法：第 1 节讲为什么要做；第 2 节讲做到什么程度、不做什么；第 3 节讲整体怎么做；第 4 节逐条记录关键取舍——面对什么问题、选了什么、为什么不选别的、付出什么代价；第 5 节是已知遗留，第 6 节是验收方式。
+- 相关文档：`pg-textsearch-multilingual.md`（关键词检索方言）、`knowledge-graph-postgres.md`（图谱存储）。
 
 ---
 
@@ -24,13 +25,14 @@
 
 ### 2.1 目标
 
-1. **空间级隔离可选**：每个空间的知识数据要么落在共享主库（`shared`），要么落在自己的 PostgreSQL（`dedicated`）。这是空间的一等属性，存于 `tenants.knowledge_data_plane_mode`，**在创建空间时确定**。
+1. **空间级隔离可选**：每个空间的知识数据（文档、分块、向量、Wiki、标签、图谱）要么落在共享主库（`shared`），要么落在空间所有者自己提供的 PostgreSQL（`dedicated`）。这是空间的一等属性，存于 `tenants.knowledge_data_plane_mode`，**在注册或新建空间时选择，之后不变**（D25）。
 2. **路由只依赖 tenant**：不引入定位索引、不双写。拿到一个数据 ID 就能知道它在哪个库，不需要先查主库。
 3. **共享空间零行为变化**：共享空间仍然只有一个库、一套事务边界，原子性、锁顺序和改造前完全一致。绝大多数空间是共享的，它们不能为少数独立空间付出正确性代价。两处有意接受的例外见 5 第 12 条。
 4. **独立空间不出现"业务上写了一半"**：跨两个库的写入有统一的规则，任何中途失败都有确定的终态或兜底恢复路径。
 5. **性能隔离**：一个空间的负载不能拖垮其他空间——连接池、慢查询、解析 worker 都要有边界。
 6. **对外接口不暴露平面**：业务 API 形状不变；数据平面状态与托管生命周期只由系统管理端接口和空间指定的数据隔离接口操作，普通业务接口不感知模式。
-7. **失败语义明确**：用户可见的读不静默丢数据；平台级维护不因一个库不可用而全体停摆；管理端不回显底层驱动错误。
+7. **失败语义明确**：一个空间的库不可用只影响这个空间——平台级读和维护跳过它并明确报告，而不是整体失败或静默少数据；管理端不回显底层驱动错误。
+8. **独立库能跟着版本升级**：新版本给知识面加的表和列，会自动应用到已经绑定的独立库上（D22）。
 
 ### 2.2 非目标
 
@@ -38,6 +40,7 @@
 - **不做知识库级独立库**。隔离粒度固定为空间，一个空间只绑定一个知识数据库。
 - **不支持运行时在 `shared` / `dedicated` 之间来回切换**。
 - **独立库只支持 PostgreSQL**（DSN、驱动、扩展探测、检索器都按 PG 构建）。
+- **平台不代建独立库**：库由空间所有者提供（建好库、装好扩展），平台只负责连接、迁移和探测。
 - **不做跨平面 join**：任何一条 SQL 只引用一个平面。
 - **sessions / messages 不迁入独立库**：它们属于对话产品数据，和知识数据的隔离诉求不同，本轮明确不做。
 
@@ -76,6 +79,7 @@
 - `knowledge_tags`、`knowledge_tag_relations`
 - `wiki_pages`、`wiki_folders`、`wiki_page_revisions`、`wiki_page_issues`、`wiki_page_contributions`（外键指向 `wiki_pages`）
 - `embeddings`（Postgres 检索器）
+- `graph_nodes`、`graph_edges`（知识图谱，见 `knowledge-graph-postgres.md`）
 
 划分原则：**和队列、租户、权限一起读写的留在控制面；随文档数量线性增长的大表进知识面。** 两条硬约束决定了几张"看起来像知识数据"的表必须留在控制面，见 D2、D3。
 
@@ -95,9 +99,9 @@
 **路由器 `DataPlaneRouter`**（接口在 `internal/types/interfaces/dataplane.go`）
 
 - 入口：`ForTenant`、`ForRoutedTenant`、`ForKnowledgeBase`、`ForKnowledgeID` / `ForChunkID` / `ForWikiPageID` / `ForTagID`、`Dedicated`、`Mode`、`Invalidate`、`Close`。
-- 路由状态只有两处：`tenants.knowledge_data_plane_mode` 和 `tenant_data_stores`（一空间一行，连接配置沿用 `ConnectionConfig` 的加密语义）。
-- 缓存：模式与 store 行同一 TTL（30s）；KB → 所属租户永久缓存（KB 不会换主人），上限 10 万条、溢出整体清空。`Invalidate` 同时清缓存、连接池，并触发注册的失效钩子（检索器缓存随之丢弃）。模式 / store 缓存与连接池各带按租户递增的失效代数：在 `Invalidate` 之前开始的目录读取或拨号，完成后发现代数变了就不回填缓存、不装池（拨号结果仅供已在等待的调用方使用并立即退役），因此本副本的失效不会被并发回填撤销。
-- 哨兵错误：`ErrTenantNotFound`、`ErrStoreMissing`、`ErrNotReady`（含 `ErrProvisioning`）、`ErrDisabled`、`ErrTenantNotReachable`。
+- 路由状态只有两处：`tenants.knowledge_data_plane_mode` 和 `tenant_data_stores`（一空间一行，状态只有 `active` / `disabled`，连接配置沿用 `ConnectionConfig` 的加密语义）。模式查询用 `Unscoped`：已软删的空间仍能查到模式，删除前入队的任务能正常收尾。
+- 缓存：模式与 store 行同一 TTL（30s）；KB → 所属租户永久缓存（KB 不会换主人），上限 10 万条、溢出整体清空。`Invalidate` 依次退役连接池、清缓存、触发注册的失效钩子（检索器缓存随之丢弃）。**每个租户只有一个失效代数**，由连接池维护：目录读取和拨号开始前先采样，完成时代数变了就不回填缓存、不装池（拨号结果只给已在等待的调用方用，然后立即退役），所以本副本的失效不会被并发回填撤销。
+- 哨兵错误：`ErrTenantNotFound`、`ErrStoreMissing`（即 `interfaces.ErrDataPlaneNotConfigured`）、`ErrNotReady`、`ErrDisabled`（即 `interfaces.ErrDataPlaneDisabled`）、`ErrTenantNotReachable`。
 - 路由失败**不回落主库**：错误挂在返回的 GORM session 上，后续语句失败关闭。回落会让独立空间的写入落进主库，比报错危险得多。
 - `dedicated` 空间在有 store 行之前**失败关闭**：路由器对"模式 dedicated 但没有 store 行"返回 `ErrStoreMissing`，因此绑定连接之前不会有任何知识写入落到主库。
 
@@ -108,8 +112,9 @@
   - 上限低于活跃独立空间数时，LRU 会反复淘汰仍在使用的池：每次重新拨号、语句缓存清空、检索引擎重建，被淘汰的池在退役宽限期内还占着连接。
   - 真正的约束在数据库侧：多个独立空间共用同一个 PG 实例时，该实例承受的空闲连接 ≈ 热空间数 × `DATA_PLANE_MAX_IDLE_CONNS` × 副本数，需对照其 `max_connections` 调整这两个变量。
 - 每池默认最多 10 个连接、2 个空闲（`DATA_PLANE_MAX_OPEN_CONNS` / `DATA_PLANE_MAX_IDLE_CONNS`）。
-- DSN 追加 `connect_timeout`（默认 5s，`DATA_PLANE_CONNECT_TIMEOUT_SEC`）、`statement_timeout`（默认 120s，`DATA_PLANE_STATEMENT_TIMEOUT_SEC`，`0` 关闭）、`application_name=weknora-dataplane`。迁移 URL 只加 `connect_timeout`，迁移不受语句超时限制。
+- DSN 追加 `connect_timeout`（默认 5s，`DATA_PLANE_CONNECT_TIMEOUT_SEC`）、`statement_timeout`（默认 120s，`DATA_PLANE_STATEMENT_TIMEOUT_SEC`，`0` 关闭）、`application_name=weknora-dataplane`。迁移 URL 只加 `connect_timeout`，迁移不受语句超时限制。未填 `sslmode` 时默认 `require`。
 - 拨号用 `singleflight` 合并并在锁外进行；被淘汰的池先退役、宽限 `statement_timeout + 30s` 后再关闭。
+- **每一次拨号都过出站 SSRF 策略**（`dial.go`）：连接池（pgx `DialFunc`）、探测（lib/pq `Dialer`）、迁移（lib/pq connector）都用 `SSRFSafeDialContext`，所以 DNS 解析结果变化（DNS rebinding）也拦得住；host 字段拒绝逗号、斜杠和空白（pgx 会把它们解释成多主机列表或 Unix socket）。
 
 **可达性粗过滤**（`ForRoutedTenant` + `access.DataPlaneReach`，取舍见 D6）
 
@@ -123,7 +128,7 @@
 2. 只有可路由 ID → 按 ID 解出的 tenant（`dbForIDSession` / `dbForPageID`）；
 3. 只有 `kb_id` → 按 KB 所属租户（`dbForKB` → `ForKnowledgeBase`）。
 
-平台级扫描（housekeeping、启动 pending 重置、文档进度列表）用 `DataPlanes` 枚举"主库 + 每个独立空间"的平面清单逐个访问；独立平面上的扫描额外带 `tenant_id = ?` 条件，防止残留行被当成别人的。
+平台级扫描（housekeeping、启动 pending 重置、文档进度列表）用 `DataPlanes` 枚举"主库 + 每个 `active` 的 store 行"逐个访问：还没绑定库或已停用的隔离空间不在清单里，也不开连接池（未绑定的库不可能有数据，停用的库不该被拨号）。打不开的平面带着错误留在清单里，由调用方决定跳过还是报告（D17）。housekeeping 每轮只枚举一次。独立平面上的扫描额外带 `tenant_id = ?` 条件，防止残留行被当成别人的。
 
 写入行的 `TenantID` 一律取 **KB 所属租户**，不是调用方租户（见 D7）。
 
@@ -137,7 +142,7 @@
 - **独立空间**：相邻同平面步骤合并成一个事务，换平面就开新事务。因此每个步骤必须独立安全：
   - 数据面写入用行级 CAS（版本 / 状态 / 归属条件）并断言 `RowsAffected`，被别人抢先就变成 no-op；
   - "不能比失败的数据步骤活得更久"的控制面副作用排在数据步骤之后；
-  - 少数必须先提交数据面的路径，在后续控制面步骤失败时执行显式补偿。
+  - 少数必须先提交数据面的路径，在后续控制面步骤失败时执行显式补偿。补偿脱离调用方的取消（`context.WithoutCancel`）并限时 30 秒，失败打 ERROR——请求被取消恰恰是最需要补偿的时候。
 - **每个数据组重新解析句柄**：数据步骤不是"整个操作解析一次"，而是每组都重新 `router.ForTenant`。长跨面操作（停用、DSN 轮换、空间退役）中途发生 `Invalidate` 时，下一个数据步骤必须失败，而不是继续用已退役的句柄写下去。
 
 **提交顺序**：控制面授权 → 数据面 CAS → 控制面收尾（理由见 D8）。
@@ -164,9 +169,10 @@
 
 优先级固定：
 
-1. KB 显式绑定了 `vector_store_id` → 用该 store（行为不变）；
-2. 未绑定且空间为 `dedicated` → 用该空间独立 PG 上的 Postgres 检索器；
-3. 未绑定且空间为 `shared` → 原有的空间引擎 / `RETRIEVE_DRIVER` 流程。
+1. KB 绑定了**外部**向量库（Elasticsearch、Qdrant、Milvus 等有自己地址的库）→ 用该库，隔离空间也一样（D23）；
+2. KB 绑定的是 Postgres / SQLite 这类"使用服务端数据库"的向量库，且空间为 `dedicated` → 用该空间独立 PG 上的 Postgres 检索器（D23）；
+3. 未绑定且空间为 `dedicated` → 用该空间独立 PG 上的 Postgres 检索器；
+4. 其余情况 → 原有的空间引擎 / `RETRIEVE_DRIVER` 流程。
 
 `retriever.SetDataPlaneEngineResolver` 原子安装解析器；解析失败**失败关闭**，绝不用主库检索去替一个独立空间检索。容器侧 `dataPlaneRetrieverRegistry` 缓存引擎并记录失效代数（D15）。进程关闭时只清引擎缓存、**不卸载解析器**：卸载会让在飞请求读到"没有独立平面"而回落共享引擎；保留它则路由器关闭后独立空间解析直接报错。容器未配置路由器时显式卸载，避免残留上一个容器的解析器。
 
@@ -174,29 +180,31 @@
 
 - `migrations/versioned/`（PG 主库）与 `migrations/sqlite/`（Lite）继续承载共享空间的知识面表。
 - 新增 `migrations/dataplane/`，只含知识面与检索器对象，不建任何控制面表：
-  - `000001_knowledge_plane`、`000002_retriever`、`000003_knowledge_parse_attempt`、`000004_wiki_page_contributions`（对应控制面 `versioned/000147` 新增的 `wiki_page_contributions` 表与 `wiki_pages.contribution_version` 列）。
-- 本轮在控制面链上的配套迁移：
-  - `versioned/000148`、`sqlite/000062`：`tenant_data_plane`（模式列 + `tenant_data_stores`）；
+  - `000001_knowledge_plane`、`000002_retriever`、`000003_knowledge_parse_attempt`、`000004_wiki_page_contributions`、`000005_pg_graph`。
+- 控制面链上的配套迁移：
+  - `versioned/000148`、`sqlite/000062`：`tenant_data_plane`（模式列 + `tenant_data_stores`）；回退 `000148` 时若还有隔离空间直接报错；
   - `versioned/000149`：PG 上删除 `wiki_ingest_results → knowledges` 外键（D3）；
-  - `versioned/000150`、`sqlite/000063`：`knowledges.parse_attempt`（D12）。
-- `RunDataPlaneMigrations` 只应用数据面组，不写进程级迁移状态，**不自动恢复 dirty**（D16）。两条迁移链都用 golang-migrate 默认的 `schema_migrations` 表，因此**独立库绝不能指向一个已含控制面表的数据库**（D20）。`dataPlaneSchemaVersion = 4`。
-- `Capabilities` 在迁移之后探测：`retriever_ready = has_vector && has_pg_search && schema_version >= dataPlaneSchemaVersion && !dirty`（当前为 4）。为兼容前端，`has_pg_search` 字段名保留、语义已改为"具备任一 BM25 方言"（`pg_search` 或 `pg_textsearch`）；方言与版本分别由 `bm25_dialect` / `bm25_dialect_version` 暴露，索引存在性由 `has_bm25_index` 暴露。详见 `pg-textsearch-multilingual.md` §4.5。
+  - `versioned/000150`、`sqlite/000063`：`knowledges.parse_attempt`（D12）；
+  - `versioned/000151`：图谱表（共享空间）。
+- `RunDataPlaneMigrations` 只应用数据面组，**版本记在单独的 `dataplane_schema_migrations` 表**，不写进程级迁移状态，**不自动恢复 dirty**（D16）。`dataPlaneSchemaVersion = 5`。
+- `Capabilities` 在迁移之后探测：`retriever_ready = has_vector && bm25_dialect != "" && has_bm25_index && schema_version >= 5 && !schema_dirty`。字段含义见 `pg-textsearch-multilingual.md` §4.6。
+- **升级**（D22）：服务启动后在后台把每个 `active` 的独立库迁到最新版本；管理端 `upgrade` 动作和 `enable` 也会迁移。失败时库继续按旧 schema 服务，能力信息里记 `upgrade_error`。
 - 静态等价性测试逐表比对两条链的列集合（D16）。
-- **演进规则**：给知识面表加列、加索引时，在 `migrations/dataplane/` **追加**新迁移（`000005_…`）并把 `dataPlaneSchemaVersion` 提到同一版本号；不要改 `000001` 快照——已部署的独立库不会重跑它。`TestDataPlaneSchemaVersionIsLastMigration` 断言常量等于迁移组的最后版本。
+- **演进规则**：给知识面表加列、加索引时，在 `migrations/dataplane/` **追加**新迁移并把 `dataPlaneSchemaVersion` 提到同一版本号；新迁移会在下次启动时自动应用到已绑定的库。`TestDataPlaneSchemaVersionIsLastMigration` 断言常量等于迁移组的最后版本，`TestDataPlaneMigrationGroupLoads` 列出整个迁移组，追加迁移时同步补上名字。
 
 ### 3.9 生命周期与管理接口
 
-- **模式选择**：空间的 `knowledge_data_plane_mode` 在创建时确定，创建即最终模式。
-  - 普通用户注册（`UserService.Register`）与自助建空间（`POST /tenants`）可传 `knowledge_data_plane_mode`；**空值取账号注册偏好**（`users.preferences.default_knowledge_data_plane_mode`），没有偏好时归一为 `shared`；非法值返回 400。注册只在本次同时创建个人空间时生效，邀请注册不暴露该选项。
+- **模式选择**（D25）：注册（`UserService.Register`，只在本次同时创建个人空间时生效，邀请注册不暴露）和新建空间（`POST /tenants`，前端「创建空间」弹窗里的「共享 / 隔离」选项）各自传 `knowledge_data_plane_mode`；**空值就是 `shared`，不从账号或其他空间继承**；非法值返回 400。选「隔离」时界面提示：建好后要在「设置 → 数据隔离」填写 PG 连接，填好之前这个空间的知识库功能不可用。
   - 管理员跨空间创建（`createTenantAdminRequest`）可在同一请求附带 `connection_config`：**带连接配置必须同时声明 `dedicated`**，否则返回 400（静默丢弃连接会让调用方以为数据已隔离）。
-- **创建即 `dedicated`，绑定只补连接**：`dedicated` 空间在没有 store 行时知识面失败关闭（3.4），因此"先建空间、再绑定"之间不存在任何写入落到主库的窗口。管理员带有效 `connection_config` 时，空间按 `dedicated` 落库后立即调 `Manager.Bind`；失败则回滚刚创建的空间（`context.WithoutCancel` + `RemoveMember` + `DeleteTenant`，成员行也必须删，否则仍占自助配额），`ErrInvalidConfig` 映射 400，其余错误返回通用 500 文案、原始错误只进日志。
-- **延迟绑定（`Manager.Bind`）**：用于创建时为 `dedicated` 但尚无 store 行的空间（自助注册、管理员创建未带连接配置、管理员创建带了连接配置）。校验顺序：连接配置可解析（否则 `ErrInvalidConfig`）→ 空间存在且模式为 `dedicated`（否则 `ErrTenantNotFound` / `ErrNotDedicated`）→ 该空间还没有任何 store 行（否则 `ErrAlreadyConfigured`）→ 控制面知识面表里没有该空间的数据（`requireEmptyControlPlane`）→ 目标前置校验 `validateTarget`（SSRF + 目标库不得已含控制面表，见 D20）。全部通过后在脱离调用方取消的 ctx 上执行 `RunDataPlaneMigrations` 与 `Capabilities` 探测，成功才在事务中写入 `active` store（`ON CONFLICT DO NOTHING` 未插入即冲突）并 `Invalidate`；任何一步失败都不落 store 行，空间保持"已选 dedicated、未配置、可重试"。绑定只补连接配置，不切换模式、不搬迁数据；已有 store 行（`active` / `failed` / `disabled`）的空间必须走管理端生命周期接口。
-- **运行时切换**：`Manager.Provision` 仍实现带屏障的两阶段切换，但**没有任何生产调用方**，仅作为内部能力与安全兜底保留（与"非目标：不做存量迁移"一致）。
+- **创建即 `dedicated`，绑定只补连接**：`dedicated` 空间在没有 store 行时知识面失败关闭（3.4），因此"先建空间、再绑定"之间不存在任何写入落到主库的窗口。管理员带有效 `connection_config` 时，空间落库后**立即**（在建 Owner 成员、设默认空间之前）调 `Manager.Bind`；失败只需删除刚建的空间，`ErrInvalidConfig` 映射 400，其余错误返回通用 500 文案、原始错误只进日志。
+- **绑定（`Manager.Bind`）**：用于 `dedicated` 但还没有 store 行的空间。校验顺序：连接配置可解析（否则 `ErrInvalidConfig`）→ 空间存在且模式为 `dedicated`（否则 `ErrTenantNotFound` / `ErrNotDedicated`）→ 该空间还没有 store 行（否则 `ErrAlreadyConfigured`）→ 目标库没有被其他空间绑定（含已停用的，否则 `ErrInvalidConfig`）→ 控制面知识面表里没有该空间的数据（`requireEmptyControlPlane`）→ 目标前置校验 `validateTarget`（SSRF、目标库不得已含控制面表、BM25 前置条件，见 D20）。全部通过后在脱离调用方取消、限时 2 分钟的 ctx 上迁移并探测，**schema 达到当前版本且不 dirty** 才在事务中写入 `active` store 并 `Invalidate`；任何一步失败都不落 store 行，空间保持"已选隔离、未配置、可重试"。
+- **生命周期动作**（都要求空间存在且为 `dedicated`）：`probe` 重新探测；`upgrade` 迁移到最新版本并探测（D22）；`disable` 置 `disabled` 并失效；`enable` 先迁移、探测、确认 schema 达标再置 `active`。写库一律列级更新，并发动作不会互相覆盖整行快照。
 - **删除空间**：`TenantHandler.DeleteTenant` 成功后调 `Manager.Retire`：store 置 `disabled`、释放本副本连接池。store 行与凭据保留（空间是软删，数据要能恢复或离线清理）。
-- **生命周期动作都要求 `dedicated`**：`Reprobe` / `Disable` / `Enable` 先校验空间存在且模式为 `dedicated`（否则 `ErrTenantNotFound` / `ErrNotDedicated`），避免为共享或已删空间复活 store 行；写库一律列级更新，并发动作不会互相覆盖整行快照。
-- **空间级数据平面接口**（`/api/v1/tenants/:id/data-plane`）：`GET` 返回 `StatusView`（模式、是否已配置、状态、能力、上次探测时间、脱敏连接配置，密码固定返回 `***`）；`PUT` 请求体为 `{connection_config}`，调用 `Manager.Bind` 完成延迟绑定。JWT 需当前空间 Admin+ 或 SystemAdmin，且路径 `:id` 必须等于当前空间；API key 需 full-access 或 `manage_tenant_settings`，**平台 key 另需 `system_tenants_manage`（AND 语义，D21）** 并由 `X-Tenant-ID` 指定目标空间。错误映射：空间不存在 404、共享空间 400、已配置 409、非法配置 400、其余 500 且不回显驱动/迁移/探测原始错误。
-- **管理端**（SystemAdmin）：`GET /api/v1/system/admin/tenants/:id/data-plane` 返回模式、状态、能力、上次探测时间（连接信息脱敏）；`PUT` 支持 `probe` / `disable` / `enable` / `configure`（未传 `action` 但带了 `connection_config` 时默认 `configure`）。`configure` 调用 `Manager.Bind`；`connection_config` 缺失返回 400，哨兵错误按 D18 映射，**非哨兵错误（控制面已有数据、迁移、探测失败）返回 500 而非 400**。
-- **设置页可见性**：前端"数据隔离"设置页仅当当前空间 `knowledge_data_plane_mode === 'dedicated'` 时可见（最小角色 `admin`），共享空间隐藏入口。未配置时展示连接表单并提交延迟绑定；已配置后只读展示脱敏连接信息、状态、向量/全文能力与 schema 版本，不提供二次编辑。
+- **空间级数据平面接口**（`/api/v1/tenants/:id/data-plane`）：`GET` 返回 `StatusView`（模式、是否已配置、状态、能力、上次探测时间、脱敏连接配置，密码固定返回 `***`）；`PUT` 请求体为 `{connection_config}`，调用 `Manager.Bind`。JWT 需当前空间 Admin+ 或 SystemAdmin，且路径 `:id` 必须等于当前空间；API key 需 full-access 或 `manage_tenant_settings`，**平台 key 另需 `system_tenants_manage`（AND 语义，D21）** 并由 `X-Tenant-ID` 指定目标空间。
+- **管理端**（SystemAdmin）：`GET /api/v1/system/admin/tenants/:id/data-plane` 同上；`PUT` 支持 `probe` / `upgrade` / `disable` / `enable` / `configure`（未传 `action` 但带了 `connection_config` 时默认 `configure`）。
+- **两个接口共用一套错误映射**（`dataPlaneErrorStatus`）：空间不存在 404；没有配置独立库 404；空间不是隔离模式 409；已配置 409；连接配置非法 400；其余错误只记日志、返回通用文案（D18）。
+- **管理器单例**：`dataplane.Manager` 由容器构造一次，注入两个接口的 handler、空间创建和启动升级任务。
+- **设置页可见性**：「数据隔离」设置页按**当前选中空间**的模式显示（登录信息里每个成员关系都带上该空间的模式），仅隔离空间可见、最小角色 `admin`。未配置时展示连接表单（`sslmode` 默认 `require`）；已配置后只读展示脱敏连接信息、状态、向量/全文能力（含方言）、schema 版本和升级错误。
 
 ### 3.10 性能隔离
 
@@ -211,14 +219,14 @@
 
 | 场景 | 行为 |
 | --- | --- |
-| 文档进度列表（用户可见读） | 任一平面不可用 → 整个请求失败，绝不静默少一个空间的文档 |
+| 文档进度列表（平台管理员的跨空间读） | 打不开的平面跳过，响应里用 `unavailable_tenants` 列出这些空间，前端提示「以下空间暂不可用」；单个文档详情所在平面不可用时返回错误 |
 | housekeeping 各项清扫、启动 pending 重置（平台级维护） | 单个平面不可用或查询失败 → 告警并跳过该平面，其余继续；独立平面上的写条件额外带 `tenant_id` |
-| `dedicated` 空间尚未绑定连接 | 知识面整体失败关闭（`ErrStoreMissing`），直到 `Bind` 成功 |
+| `dedicated` 空间尚未绑定连接 | 知识面整体失败关闭（`ErrStoreMissing`），直到 `Bind` 成功；平台级扫描不列出它 |
+| 独立库升级失败 | 继续按旧 schema 服务，能力信息记 `upgrade_error`（固定文案，细节在日志）；依赖新表的功能在该空间报错，直到升级成功 |
 | 解析任务超出空间并发份额 | 延后重试，不消耗重试次数；最后一次尝试强制放行 |
-| 管理端数据平面接口 | `ErrTenantNotFound` / `ErrStoreMissing` → 404 + 固定文案；`ErrNotDedicated` / `ErrAlreadyConfigured` → 409；`ErrInvalidConfig` → 400；其他错误只记日志、返回通用文案（`configure` 为 500，`probe` / `enable` 为 502） |
-| 空间级数据平面接口 | 空间不存在 → 404；共享空间 → 400；已配置 → 409；非法配置 → 400；控制面已有知识数据或迁移/探测失败 → 500 通用文案，原始错误只进日志 |
-| 延迟绑定失败 | 不落 store 行，空间保持 `dedicated` 未配置状态，可修正配置后重试；外部 PG 上已建对象不清理（5 第 4 条） |
-| 创建空间时绑定失败 | 回滚空间（含 Owner 成员行），日志保留原始错误，响应不回显 |
+| 数据平面接口（空间级与管理端） | 见 3.9 的统一错误映射；其他错误只记日志、返回通用文案 |
+| 绑定失败 | 不落 store 行，空间保持隔离、未配置状态，可修正配置后重试；外部 PG 上已建对象不清理（5 第 4 条） |
+| 创建空间时绑定失败 | 删除刚建的空间，日志保留原始错误，响应不回显 |
 | 检索器解析失败 | 失败关闭，不回落主库检索 |
 | 外部 ID 指向不可达的独立空间 | 等同"行不存在"，不开池、不回落、不泄露存在性 |
 
@@ -332,7 +340,7 @@
   - 注意：`SaveAttemptSummary` 等 CAS 命中 0 行时返回 `nil` 而非错误，语义是"本次投递不再是所有者、跳过"，后续写入不会执行，调用方得到 `saved=false`。
 - **为什么**：fencing 的检查和写入必须原子，所以 token 必须和被保护的行在同一个库。放弃的两个方案：① 把尝试计数整体搬到数据面——违反 D2 的硬约束；② 每次数据面写前回查控制面 span——检查与写入不在一个事务，窗口仍在。只搬"当前尝试号"这一个值，计数和历史仍留在控制面，两边各守其职。
 - **兼容**：存量行 `parse_attempt = 0`，任何尝试都能写；`attempt <= 0` 的旧投递只依赖 span 栅栏。共享空间同样盖章（与控制面同事务，无额外往返）。
-- **代价**：数据面写入多一次行锁读；三条迁移链各加一个迁移，`dataPlaneSchemaVersion` 升到 4；**新增数据面写入口必须调用 `fenceParseAttempt` 或带 `parse_attempt` 条件**（当前覆盖面靠 review 保证，见 5 第 10 条）。
+- **代价**：数据面写入多一次行锁读；三条迁移链各加一个迁移；**新增数据面写入口必须调用 `fenceParseAttempt` 或带 `parse_attempt` 条件**（当前覆盖面靠 review 保证，见 5 第 10 条）。
 
 ### 4.4 性能隔离
 
@@ -341,7 +349,7 @@
 - **问题**：原连接池在全局锁内拨号，一个连不上的独立库会让所有空间取池排队；淘汰时直接 `Close`，会打断正在使用该池的请求；独立库没有语句超时，一条慢查询可以长期占住连接。
 - **决策**：`singleflight` 合并同空间拨号、拨号移到锁外；被淘汰或 DSN 轮换的池先退役（`SetMaxIdleConns(0)`），宽限 `statement_timeout + 30s` 后关闭；router 关闭时清空退役池，此后取池返回 `errPoolCacheClosed`；DSN 加连接超时、语句超时和 `application_name`（方便在租户 PG 侧识别和限流）；store 行与模式同 TTL 缓存，避免每次取池都查主库。
 - **为什么**：隔离的目标是"一个空间的故障只影响它自己"。锁内拨号让单点故障变成全局阻塞；直接关池让正常的淘汰变成用户可见的报错。宽限期取"语句超时 + 30s"，是因为语句超时保证了在途查询的上界。
-- **失效代数**：`invalidate` 递增该租户的代数；拨号前记录代数，完成时若已变化则不装入缓存、直接退役（已在等待的调用方照常拿到句柄）。否则"拨号中被禁用"的平面会在失效后把池装回去。
+- **失效代数**：`invalidate` 递增该租户的代数；路由器在读目录、拨号之前采样一次并把它传给连接池，完成时若已变化则不装入缓存、直接退役（已在等待的调用方照常拿到句柄）。否则"拨号中被禁用"的平面会在失效后把池装回去。路由器的模式 / store 缓存用同一个代数，不再单独维护一份。
 - **代价**：退役池在宽限期内仍占对端连接；超过 120s 的单条数据面语句会被 PG 取消，有需要时调 `DATA_PLANE_STATEMENT_TIMEOUT_SEC`。"最多 100 个池"只约束**缓存中**的池：退役池不计入上限，数量取决于宽限期内的失效 / 淘汰次数；退役池已 `SetMaxIdleConns(0)`，只持有在途连接，单个约 90 KB + 一个定时器。
 
 #### D14 解析任务按空间限并发（副本级份额）
@@ -373,18 +381,20 @@
 
 #### D16 数据面迁移：不自动恢复 dirty，schema 快照必须有等价性测试
 
-- **问题**：① `RunDataPlaneMigrations` 原本开启 `AutoRecoverDirty`；② `migrations/dataplane/` 是手工快照，不从控制面迁移链派生，控制面给知识面表加列时独立库会静默缺列。
-- **决策**：① 关闭自动恢复，dirty 直接报错并给出版本号；② 新增静态等价性测试，解析两条迁移链逐表比对列集合，并断言数据面没有知识面之外的表；另有可选的 PG 实测列对比（`WEKNORA_DATAPLANE_TEST_PG_URL` + `WEKNORA_DATAPLANE_TEST_CONTROL_PG_URL`）。
-- **为什么**：自动恢复是"回退版本号 + 重跑"，会在**客户真实知识数据**上重复执行一个已部分生效的迁移，风险远大于停下来等人。快照漂移是静默错误，只能靠测试强制拦截。
+- **问题**：① `RunDataPlaneMigrations` 原本开启 `AutoRecoverDirty`；② `migrations/dataplane/` 是手工快照，不从控制面迁移链派生，控制面给知识面表加列时独立库会静默缺列；③ 两条迁移链原来共用 golang-migrate 默认的 `schema_migrations` 表。
+- **决策**：① 关闭自动恢复，dirty 直接报错并给出版本号；② 静态等价性测试解析两条迁移链逐表比对列集合，并断言数据面没有知识面之外的表；另有可选的 PG 实测列对比（`WEKNORA_DATAPLANE_TEST_PG_URL` + `WEKNORA_DATAPLANE_TEST_CONTROL_PG_URL`）；③ 数据面迁移版本记在 `dataplane_schema_migrations`。
+- **为什么**：自动恢复是"回退版本号 + 重跑"，会在**客户真实知识数据**上重复执行一个已部分生效的迁移，风险远大于停下来等人。快照漂移是静默错误，只能靠测试强制拦截。两条链各用一张版本表，从结构上就不会互相把对方的版本号当成自己的。
 - **代价**：独立库迁移失败需要人工介入；新增知识面列必须同步写数据面迁移，否则测试失败——这正是目的。静态测试只比较**列集合**，索引、约束、默认值、触发器、列类型的漂移拦不住，只能靠 3.8 的演进规则和 review。已知的一处类型差异：数据面 `tenant_id` 为 `bigint`，控制面部分表为 `INTEGER`；数据面更宽、Go 侧为 `uint64`，功能无影响。
 - **down 迁移**：数据面 `000001.down` 会删除 `chunks_seq_id_seq` / `knowledge_tags_seq_id_seq`（序列没有 `OWNED BY`，删表不会带走）；SQLite `000062_tenant_data_plane.down` 会删除 `tenants.knowledge_data_plane_mode`，否则回退后再升级会报重复列。两者已在真实 PG / SQLite 上做过 up → down → up 往返。
 
-#### D17 失败语义分层：用户可见读失败关闭，平台级维护跳过单平面
+#### D17 一个平面不可用只影响它自己
 
-- **问题**：某个独立库不可用时，统一"尽力而为"还是区分场景？
-- **决策**：区分（见 3.11）。文档进度列表这类用户可见读**失败关闭**；housekeeping、启动 pending 重置这类平台级维护**跳过该平面并告警**。具体落实：`sweepCandidates`、`sweepStuckSummaries`、`terminalKnowledgeStates` 等在单平面查询失败时 `continue` 而不是中止整轮；启动 pending 重置同样逐平面继续，并统计失败平面数。
-- **为什么**：用户可见读少一个空间的数据，会被读成"没有文档"，比报错更误导；平台维护如果因一个库挂掉而整轮中止，所有其他空间的卡死任务都得不到恢复。跳过是安全方向——该平面本轮不恢复，下轮再试。
-- **代价**：文档进度列表在某个平面故障时整体不可用。
+- **问题**：某个独立库没绑定、被停用或连不上时，平台级的读和维护怎么办？原实现里文档进度控制台只要有一个平面打不开就整体 500，而"没绑定库"和"被停用"在新建隔离空间后是常态。
+- **决策**：
+  - 平面清单只列 `active` 的 store（3.5）：没绑定、已停用的空间根本不进清单，不开池。
+  - 打不开的平面：文档进度列表跳过并在 `unavailable_tenants` 里列出；housekeeping、启动 pending 重置跳过并告警（`sweepCandidates`、`sweepStuckSummaries`、`terminalKnowledgeStates` 在单平面失败时 `continue`）。
+- **为什么**：控制台是平台管理员看全局的地方，一个客户的库挂了不能让所有人都看不到；但也不能静默少一块——少了会被读成"那个空间没有文档"，所以明确列出不可用的空间。平台维护如果因一个库挂掉而整轮中止，其他空间的卡死任务都得不到恢复；跳过是安全方向，下轮再试。
+- **代价**：控制台对不可用的空间只能显示"暂不可用"，看不到它的文档。
 
 #### D18 管理端不回显底层错误
 
@@ -393,52 +403,90 @@
 - **为什么**：迁移、探测、驱动错误可能带主机名、用户名、DSN 片段。
 - **代价**：排查需要看服务端日志。
 
-#### D20 绑定目标的前置校验：SSRF + 拒绝已含控制面表的库
+#### D20 绑定目标的前置校验：SSRF、控制面库、重复绑定、BM25 前置条件
 
-- **问题**：绑定一个独立库意味着服务端会去拨号一个**调用方指定**的地址，并在上面跑迁移。这是用户输入边界：① 可以借此探测内网（SSRF）；② 两条迁移链共用 golang-migrate 默认的 `schema_migrations` 表，若目标其实是一个控制面库，控制面版本号远超前，会静默跳过全部数据面迁移，且该空间的知识行会通过一个同时装着所有空间控制数据的句柄读写。
-- **决策**：`validateTarget` 在任何落库与外部动作之前做两件事：
-  1. `ValidateConnectionAddr` 对实际拨号地址（裸 host 补默认端口 5432）执行统一的出站 SSRF 策略，失败返回 `ErrInvalidConfig`；
-  2. `ControlPlaneTablesPresent` 探测目标库是否已有 `tenants` / `knowledge_bases`，有则拒绝（`ErrInvalidConfig`）。
-  任何一项失败都不落 store 行、不跑迁移、不关闭空间的知识面。**已存储的配置不再复验**——只有调用方新提交的连接才走这条路径。
-- **为什么**：这是"由谁触发外部连接"的边界，和向量库 Base URL 属于同一类，必须复用同一套策略而不是自己写一份；控制面库探测则把一个静默且不可逆的误配置变成绑定时的明确失败。
+- **问题**：绑定一个独立库意味着服务端会去拨号一个**调用方指定**的地址，并在上面跑迁移。这是用户输入边界：① 可以借此探测内网（SSRF），绑定时校验过的域名之后也可能解析到别的地址；② 目标如果其实是控制面库，该空间的知识行会通过一个同时装着所有空间控制数据的句柄读写；③ 两个空间绑到同一个库，会通过不带 `tenant_id` 的扫描看到彼此的行。
+- **决策**：
+  1. 绑定时 `ValidateConnectionAddr` 对实际拨号地址（裸 host 补默认端口 5432）执行统一的出站 SSRF 策略；之后**每一次拨号**（池、探测、迁移）都经 `SSRFSafeDialContext` 再判一次（3.4）。
+  2. `ControlPlaneTablesPresent` 探测目标库是否已有 `tenants` / `knowledge_bases`，有则拒绝。
+  3. 目标库（host:port/dbname）已被其他空间绑定（含已停用）则拒绝。
+  4. BM25 前置条件不满足则拒绝（见 `pg-textsearch-multilingual.md` §4.8）。
+  任何一项失败都返回 `ErrInvalidConfig`，不落 store 行、不跑迁移。
+- **为什么**：这是"由谁触发外部连接"的边界，和向量库 Base URL 属于同一类，必须复用同一套策略；只在绑定时校验挡不住 DNS rebinding，所以放到拨号层。控制面库和重复绑定都是静默且难以恢复的误配置，绑定时明确失败最好。
 - **运维约束**：出站策略封禁 PostgreSQL 默认端口 5432，且拒绝裸 IP，因此专用库主机通常必须显式加入 `SSRF_WHITELIST` / `SSRF_WHITELIST_EXTRA`（白名单判定先于端口与 DNS 判定）。
-- **代价**：白名单之外的专用库无法绑定；探测多一次目标库往返。
+- **代价**：白名单之外的专用库无法绑定；探测多一次目标库往返；两个空间同时绑定同一个库的并发窗口没有加锁（管理员操作，接受）。
 
-### 4.6 生命周期
+### 4.6 生命周期、升级与产品边界
 
 #### D19 创建即最终模式，绑定只补连接；不做运行时切换、不做 Redis 广播失效
 
 - **问题**：
-  1. 空间从 `shared` 切到 `dedicated` 时，其他副本在 30s 模式缓存内仍按 `shared` 把写入落进主库，切换后这些行永远读不到。原先"无知识数据"的检查只看 `knowledges`，且只在迁移前做一次，之后的窗口无保护。
+  1. 如果允许空间从 `shared` 切到 `dedicated`，其他副本在 30s 模式缓存内仍按 `shared` 把写入落进主库，切换后这些行永远读不到；存量数据还要搬迁。
   2. 删除空间后其独立连接池不释放，store 仍是 `active`。
 - **决策**：
-  1. **创建即最终模式**：空间按 `dedicated` 落库，在有 store 行之前知识面失败关闭（3.4），绑定连接只是补齐缺失的 store 行。因此生产路径上**不存在 shared → dedicated 的窗口**，也不需要等待模式缓存过期的屏障。带连接配置的管理员创建在同一请求里完成绑定，失败回滚空间（3.9）。
-  2. **屏障保留为内部能力**：`Manager.Provision` 仍实现两阶段切换（写 `preparing` → 该空间知识面整体关闭 → 等待 `modeTTL + 2s` → 迁移、探测 → 激活事务里复核全部带 `tenant_id` 的知识面表在主库没有该空间的行 → CAS 翻转模式并置 `active`；失败置 `failed` 并重新开放共享面），但**没有任何生产调用方**，仅作为将来做存量切换时的安全兜底。
-  3. **删除收尾**：`Manager.Retire` 把 store 置 `disabled` 并 `Invalidate` 本副本；其他副本 TTL 后对已删空间返回 `ErrTenantNotFound`，池随空闲回收。
-- **为什么不暴露存量切换接口**：和非目标一致；在线切换真正的难点是存量数据搬迁（屏障要求主库没有该空间的行），而不是 32s 等待。若将来要做，应设计为异步任务 + 状态轮询，而不是同步接口。
-- **为什么不做 Redis 广播失效**：唯一会改变"写入落在哪个库"的转换已从生产路径移除。`disable` / `enable` / `probe` / 删除在其他副本上最多滞后一个 TTL，期间访问的是同一份数据或被拒绝，不会写错库。广播只能缩短窗口、不改变正确性，却要引入常驻订阅、重连处理，并且消息丢失时仍要靠 TTL 兜底。若将来产品要求"停用必须全网立即生效"，再单独给 `disable` 加。
-- **代价**：绑定失败必须回滚空间（而不是留下一个可继续用的共享空间）；`dedicated` 空间在绑定成功前完全不可用，这是"消除窗口"的必然结果。
+  1. **创建即最终模式**：空间按 `dedicated` 落库，在有 store 行之前知识面失败关闭（3.4），绑定连接只是补齐缺失的 store 行。生产路径上不存在 shared → dedicated 的窗口，也不需要等待模式缓存过期的屏障。原来作为"内部能力"保留的两阶段切换（`Manager.Provision`、`preparing` / `failed` 状态）没有调用方，已删除。
+  2. **删除收尾**：`Manager.Retire` 把 store 置 `disabled` 并 `Invalidate` 本副本；其他副本 TTL 后对已删空间返回 `ErrTenantNotFound`，池随空闲回收。
+- **为什么不做在线切换**：真正的难点是存量数据搬迁，不是缓存窗口；产品也没有这个需求。将来要做，应设计为异步任务 + 状态轮询。
+- **为什么不做 Redis 广播失效**：唯一会改变"写入落在哪个库"的转换已不存在。`disable` / `enable` / `probe` / `upgrade` / 删除在其他副本上最多滞后一个 TTL，期间访问的是同一份数据或被拒绝，不会写错库。广播只能缩短窗口、不改变正确性，却要引入常驻订阅、重连处理。若将来产品要求"停用必须全网立即生效"，再单独给 `disable` 加。
+- **代价**：`dedicated` 空间在绑定成功前完全不可用，这是"消除窗口"的必然结果。
+
+#### D22 独立库在启动时自动升级
+
+- **问题**：独立库只在绑定时跑过一次迁移，之后永远停在当时的版本。新版本给知识面加表（例如 `000005_pg_graph`）后，已绑定的库会在运行时报 `relation does not exist`。
+- **决策**：`Manager.Upgrade(tenant)` = 迁移到最新版本 + 重新探测 + 写回能力 + 失效。三个触发点：
+  1. 服务启动后后台执行 `UpgradeAll`：遍历 `active` 的 store，最多 4 个并发，不阻塞启动（SQLite 部署不执行）；
+  2. 管理端 `upgrade` 动作；
+  3. `enable`。
+  失败时**不改 store 状态**：保留上一次的能力快照，额外写 `upgrade_error`（固定文案，细节只进日志），库继续按旧 schema 服务。`Bind` / `Enable` 只有 schema 达到当前版本且不 dirty 才写 `active`。
+- **为什么**：
+  - 启动是新代码第一次运行的时机，在这里把库带到代码期望的版本最自然；后台执行，一个客户库慢或挂不影响服务起来。
+  - golang-migrate 每个库有 advisory lock，多副本同时启动时在同一个库上串行，不会重复执行。
+  - 失败不停用：停用会让这个空间整个不可用；继续按旧 schema 服务，只有依赖新表的功能报错，影响面更小，运维看 `upgrade_error` 处理后再触发 `upgrade`。
+- **代价**：升级失败期间该空间的新功能不可用；启动后有一段时间新旧版本并存（升级完成前）。
+
+#### D23 隔离空间可以绑定外部向量库；"服务端数据库"向量库跟着空间走
+
+- **问题**：知识库可以绑定一个向量库（`vector_store_id`）。隔离空间的知识库绑了外部向量库时向量存哪？绑的是 Postgres 向量库（`use_default_connection`，即"用服务端连着的那个库"）时又存哪？
+- **决策**：
+  - 不限制隔离空间绑定外部向量库（Elasticsearch、Qdrant 等）：向量按用户的选择存进那个库。
+  - Postgres / SQLite 向量库没有自己的地址，用的是"服务端数据库"；对隔离空间来说，服务端数据库就是它自己的 PG，所以检索工厂把这类绑定解析为隔离空间的 Postgres 检索器（3.7）。
+- **为什么**：外部向量库是用户显式选择的存储位置，限制它只会减少灵活性，实现上也不增加复杂度；而 Postgres 向量库如果按字面去连主库，隔离空间的向量会写进共享主库，检索时又因为分块在另一个库而返回空——这是一个必须消除的坑。
+- **代价**："隔离空间的数据在哪"多了一种答案：绑定外部向量库时，向量在用户指定的外部库里，不在空间自己的 PG 里。
+
+#### D24 `database_query` 只在隔离空间拒绝跨平面 JOIN
+
+- **问题**：Agent 的 `database_query` 工具让模型直接写 SQL。`knowledge_bases` 在控制面，`knowledges` / `chunks` 在知识面；原实现对所有空间都拒绝把它们 JOIN 在一起，工具描述里却还给了一个 JOIN 示例。
+- **决策**：先算出查询范围内知识数据所在的平面；只有落在独立库时才拒绝混用两类表，共享空间照常 JOIN。工具描述改成"隔离空间里不能 JOIN"。
+- **为什么**：共享空间所有表都在一个库里，JOIN 一直是对的；为少数隔离空间让所有空间退化违反目标 3。
+- **代价**：同一条 SQL 在共享空间能跑、在隔离空间会被拒绝，错误信息里说明原因和改法（分开查）。
+
+#### D25 存储模式按空间选，不继承；隔离库由用户提供
+
+- **问题**：原实现把注册时的选择存成账号偏好，之后新建的空间默认继承；新建空间弹窗里也没有选项。
+- **决策**：删除账号偏好。注册和新建空间各自显式选择，不填就是共享；建空间弹窗增加「共享 / 隔离」选项。隔离库由空间所有者自己提供，平台不代建。
+- **为什么**：存储模式是空间的属性，不是人的属性；继承会让用户在不知情的情况下建出一个"必须先配数据库才能用"的空间。平台代建库涉及容量、计费、备份责任，不在本期范围。
+- **代价**：用户每次建隔离空间都要自己准备一个装好扩展的 PG，并让运维把它的地址加进 `SSRF_WHITELIST`。
 
 ---
 
 ## 5. 已知遗留与风险
 
 1. 直接读 Gin 上下文租户键（而非请求 ctx）的 handler 仍可能拿到调用方租户；已修 `validateWikiKB`，新增 handler 需遵循 D7。
-2. `internal/dataplane/config.go` 的 `dataPlaneSchemaVersion = 4` 是硬编码，新增数据面迁移要同步修改（忘改会被 `TestDataPlaneSchemaVersionIsLastMigration` 拦下）。
+2. `dataPlaneSchemaVersion` 是硬编码，新增数据面迁移要同步修改（忘改会被 `TestDataPlaneSchemaVersionIsLastMigration` 拦下）。
 3. `frontend/src/utils/citationMarkdown.ts` 的 UUID 正则不匹配可路由 ID（前端未改）。
 4. 绑定失败时不会清理外部 PG 上已创建的对象。
-5. 独立库只支持 PostgreSQL。
+5. 独立库只支持 PostgreSQL，且由用户提供；库地址必须在 `SSRF_WHITELIST` 里。
 6. 跨面半提交残留（finalizing 文档、页面已写而回执未标）依赖 housekeeping Sweep A，阈值窗口内用户看到"处理中"。
 7. 旧 UUID 不可路由，ID-only 查询对旧 ID 一律回主库；前提是独立库只承载新 ID。
 8. 解析公平是副本级份额，不是全局严格公平；自动份额在解析容量 ≤ 1 时返回 1（没有可保留的槽位）。
 9. 缓存失效在本副本即时生效且带代数，不会被并发回填撤销；其他副本靠 30s TTL（D19 说明了为何不影响正确性）。
 10. D12 的覆盖面靠 review 保证，没有静态检查：通用列更新入口 `UpdateKnowledgeColumn` / `UpdateKnowledgeColumns` 不带 `parse_attempt` 条件，摘要生成与刷新、后处理等异步附属写入经由它们落库时不受栅栏保护；新增数据面写入口必须显式加栅栏。
 11. PG 集成测试是可选的，CI 没有 PG 时不执行；静态等价性测试始终执行。
-12. 目标 3 的两处有意例外：① 文档进度列表与详情（`DocumentProgressService.List` / `Detail`）有 router 时不再开 `RepeatableRead` 只读事务，共享空间也是如此，并发写入时状态与总数可能短暂对不上；② D14 的解析限流同样作用于共享空间。
+12. 目标 3 的两处有意例外：① 文档进度列表与详情有 router 时不再开 `RepeatableRead` 只读事务，共享空间也走"先读文档、再批量查控制面"的同一条路径（控制面 `IN` 列表按 1000 个一批），并发写入时状态与总数可能短暂对不上；② D14 的解析限流同样作用于共享空间。
 13. 数据面 schema 等价性只覆盖列集合（D16），列类型漂移不会被测试拦下；独立库也缺少扩展升级迁移（只 `CREATE EXTENSION IF NOT EXISTS`）。
 14. D3 的账本清理目前只有知识库删除一个调用点（`knowledgebase.go` 的 `cleanupTasksForKnowledgeBase`），单文档硬删除不清理账本；知识库删除是"先清控制面账本、再删数据面行、返回前再兜底一次"，与单文档硬删除的顺序相反，中途失败会留下"账本已清、数据行还在"。
-15. 管理端数据平面接口对"空间不存在"（404 `tenant not found`）与"空间存在但没有独立平面"（404 `tenant has no dedicated data plane`）返回不同文案，仅 SystemAdmin 可见，风险可接受。
-16. `internal/application/service` 与 `internal/application/service/memory` 有 4 个与本改动无关的既有失败：`TestSentAttachmentRemainsReadableAfterExpiryAndFork`、`TestUserMachineReclaimCommitsWithRealManagerAndRepository`、`TestSkillPythonVerifier`、`TestVectorSearchHonoursKindAndLifecycleFilters`，在干净的基线上同样失败。
+15. 升级失败的独立库停在旧 schema，依赖新表的功能在该空间报"表不存在"，直到管理员处理后重新 `upgrade`（D22）。
+16. 路由入口仍有 `ForTenant` / `ForRoutedTenant` / `ForKnowledgeBase` / 四个 `For*ID` 多个；收敛为"按租户 / 按 ID / 按 KB"三个，以及把 fencing 写法收成一个原语，是后续可做的简化，本期未做。
 
 ---
 
@@ -456,7 +504,7 @@ go test ./internal/dataplane/... ./internal/dataplaneid/... \
 go test ./internal/dataplane/ ./internal/router/ -race -count=1
 ```
 
-`internal/application/service` 单独执行，除 5 第 16 条的既有失败外应全部通过。具备 PostgreSQL 环境时，设置 `WEKNORA_DATAPLANE_TEST_PG_URL`（指向一个空库）再跑 `./internal/dataplane/ ./internal/database/`，覆盖独立库的迁移与能力探测。
+`internal/application/service` 单独执行。具备 PostgreSQL 环境时，设置 `WEKNORA_DATAPLANE_TEST_PG_URL`（指向一个空库）再跑 `./internal/dataplane/ ./internal/database/`，覆盖独立库的迁移与能力探测；PG 集成测试会拨号测试库，需要把测试库地址段加进 `SSRF_WHITELIST`。
 
 ### 6.2 关键测试与它们守护的决策
 
@@ -469,14 +517,17 @@ go test ./internal/dataplane/ ./internal/router/ -race -count=1
 | `internal/dataplane/router_access_test.go` | D6：可达性粗过滤 |
 | `internal/logger/logger_test.go` | D6：可达性守卫随 ctx 克隆保留 |
 | `internal/container/dataplane_retriever_test.go` | 3.7 / D15：关闭期间独立空间检索仍失败关闭 |
-| `internal/dataplane/pool_test.go` | D13：锁外拨号、退役宽限、关闭后拒绝、失效 epoch；D15：失效代数压过在途 catalog 读取 |
-| `internal/dataplane/provision_test.go` | D19：切换屏障、全表复核、Retire；D20：SSRF 与控制面库拒绝且不落行、不迁移；延迟绑定：校验失败不落 store、成功写 active、控制面已有知识面行被拒；`dataPlaneSchemaVersion` 与迁移组一致 |
+| `internal/dataplane/pool_test.go` | D13：锁外拨号、退役宽限、关闭后拒绝、失效代数压过在途 catalog 读取与拨号 |
+| `internal/dataplane/provision_test.go` | 绑定：校验失败不落 store、schema 不达标或 dirty 不写 active、成功写 active、控制面已有知识面行被拒；D20：SSRF、控制面库、重复绑定同一个库都被拒且不迁移；D22：升级失败保留旧能力并记 `upgrade_error`，再次成功后清除；Retire；`dataPlaneSchemaVersion` 与迁移组一致 |
+| `internal/application/service/document_progress_test.go` | D17：打不开的平面被跳过并在 `unavailable_tenants` 里列出 |
+| `internal/application/service/retriever/factory_dataplane_test.go` | 3.7 / D23：Postgres 向量库跟着隔离空间走，外部向量库保持不变 |
+| `internal/agent/tools/database_query_plane_test.go` | D24：共享空间可 JOIN，隔离空间拒绝混用两个平面的表 |
 | `internal/router/data_plane_tenant_test.go` | 空间级 `GET/PUT /tenants/:id/data-plane`：权限与空间匹配、配置守卫、API key 策略（D21 的 AND 语义） |
-| `internal/router/data_plane_admin_test.go` | 管理端状态、SystemAdmin 限制、`configure` 等 action 校验、哨兵错误映射 |
+| `internal/router/data_plane_admin_test.go` | 管理端状态、SystemAdmin 限制、action 校验、统一的哨兵错误映射 |
 | `internal/middleware/api_key_gate_test.go` | D21：平台能力是附加的 AND 要求，full-access 也不能绕过 |
 | `internal/application/service/user_provisioning_test.go` | 注册时 `knowledge_data_plane_mode` 生效与非法值拒绝 |
-| `internal/handler/auth_register_invite_only_test.go`、`internal/handler/tenant_self_service_policy_test.go` | 注册/自助与管理创建空间时的数据平面模式请求行为 |
+| `internal/handler/auth_register_invite_only_test.go`、`internal/handler/tenant_self_service_policy_test.go` | 注册/自助与管理创建空间时的模式请求；D25：不填即共享、不继承 |
 | `internal/router/parse_fairness_test.go` | D14：限并发、不耗重试、强制放行、延后递增 |
-| `internal/application/service/knowledge_housekeeping_plane_skip_test.go` | D17：单平面失败跳过 |
+| `internal/application/service/knowledge_housekeeping_plane_skip_test.go` | D17：只枚举 `active` 的 store，单平面失败跳过 |
 | `internal/application/service/knowledgebase_task_cancel_test.go`、`internal/handler/rbac_lookups_test.go` | D7：取 KB 所属租户 |
-| `internal/database/dataplane_migration_test.go` | D16：迁移版本与 schema 等价性 |
+| `internal/database/dataplane_migration_test.go`、`dataplane_schema_parity_test.go` | D16：迁移组完整、schema 等价性 |
