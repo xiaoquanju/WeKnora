@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -449,37 +448,6 @@ func (m *Manager) Upgrade(ctx context.Context, tenantID uint64) (*StatusView, er
 		return nil, upgradeErr
 	}
 	return m.Status(ctx, tenantID)
-}
-
-// upgradeConcurrency bounds how many planes UpgradeAll migrates at once.
-const upgradeConcurrency = 4
-
-// UpgradeAll upgrades every active dedicated plane. It is meant to run in the
-// background after startup; one failing plane is logged and does not stop the
-// others. golang-migrate takes an advisory lock per database, so replicas that
-// start together serialize on each plane instead of racing.
-func (m *Manager) UpgradeAll(ctx context.Context) {
-	var tenantIDs []uint64
-	if err := m.control.WithContext(ctx).Model(&types.TenantDataStore{}).
-		Where("status = ?", types.DataStoreActive).
-		Pluck("tenant_id", &tenantIDs).Error; err != nil {
-		logger.Errorf(ctx, "dataplane: list data planes to upgrade: %v", err)
-		return
-	}
-	sem := make(chan struct{}, upgradeConcurrency)
-	var wg sync.WaitGroup
-	for _, tenantID := range tenantIDs {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(tenantID uint64) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if _, err := m.Upgrade(ctx, tenantID); err != nil {
-				logger.Errorf(ctx, "dataplane: tenant %d stays on its current schema: %v", tenantID, err)
-			}
-		}(tenantID)
-	}
-	wg.Wait()
 }
 
 func (m *Manager) readStore(ctx context.Context, tenantID uint64) (*types.TenantDataStore, error) {
