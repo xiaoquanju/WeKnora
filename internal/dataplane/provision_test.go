@@ -505,3 +505,26 @@ func TestManagerBindRequiresCurrentSchema(t *testing.T) {
 	require.NoError(t, control.Model(&types.TenantDataStore{}).Count(&count).Error)
 	require.Zero(t, count)
 }
+
+func TestManagerBindRejectsDatabaseOfAnotherWorkspace(t *testing.T) {
+	m, _, control := setupBarrierTest(t)
+	ctx := context.Background()
+	for _, id := range []uint64{10000, 10001} {
+		require.NoError(t, control.Create(&types.Tenant{
+			ID: id, Name: "t", KnowledgeDataPlaneMode: types.KnowledgeDataPlaneDedicated,
+		}).Error)
+	}
+	require.NoError(t, control.Create(&types.TenantDataStore{
+		TenantID: 10000, Status: types.DataStoreDisabled,
+		ConnectionConfig: types.ConnectionConfig{Host: "DB", Port: 5432, Username: "a", Database: "kb"},
+	}).Error)
+	oldMigrate := runDataPlaneMigrations
+	t.Cleanup(func() { runDataPlaneMigrations = oldMigrate })
+	runDataPlaneMigrations = func(string) error {
+		t.Fatal("migrations must not run against another workspace's database")
+		return nil
+	}
+	err := m.Bind(ctx, 10001, types.ConnectionConfig{Host: "db", Username: "b", Database: "kb"}, "owner")
+	require.ErrorIs(t, err, ErrInvalidConfig)
+	require.ErrorContains(t, err, "already bound to workspace 10000")
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/database/dialect"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -323,8 +324,10 @@ func (r *knowledgeSpanRepository) cancelStaleRoot(
 	if root.Attempt <= 0 || root.SpanID == "" {
 		return cause
 	}
+	undoCtx, cancel := compensationContext(ctx)
+	defer cancel()
 	now := time.Now().UTC()
-	err := r.db.WithContext(ctx).Model(&types.KnowledgeProcessingSpan{}).
+	err := r.db.WithContext(undoCtx).Model(&types.KnowledgeProcessingSpan{}).
 		Where("knowledge_id = ? AND attempt = ? AND span_id = ? AND status IN ?",
 			root.KnowledgeID, root.Attempt, root.SpanID,
 			[]string{types.SpanStatusPending, types.SpanStatusRunning}).
@@ -336,6 +339,7 @@ func (r *knowledgeSpanRepository) cancelStaleRoot(
 			"updated_at":    now,
 		}).Error
 	if err != nil {
+		logger.Errorf(ctx, "Failed to cancel stale root attempt %d of %s: %v", root.Attempt, root.KnowledgeID, err)
 		return fmt.Errorf("%w (cancelling the stale root also failed: %v)", cause, err)
 	}
 	return cause

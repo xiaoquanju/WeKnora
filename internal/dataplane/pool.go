@@ -124,14 +124,14 @@ type poolCache struct {
 
 func newPoolCache(open func(string) (*gorm.DB, error), onEvict func(uint64)) *poolCache {
 	return &poolCache{
-		entries:  make(map[uint64]*poolEntry),
-		lru:      list.New(),
-		maxPools: envInt("DATA_PLANE_MAX_POOLS", defaultMaxPools),
-		idleTTL:  envDurationMinutes("DATA_PLANE_POOL_IDLE_TTL_MIN", defaultIdleTTL),
-		open:     open,
-		now:      time.Now,
-		onEvict:  onEvict,
-		grace:    poolLimitsFromEnv().retireGrace(),
+		entries:     make(map[uint64]*poolEntry),
+		lru:         list.New(),
+		maxPools:    envInt("DATA_PLANE_MAX_POOLS", defaultMaxPools),
+		idleTTL:     envDurationMinutes("DATA_PLANE_POOL_IDLE_TTL_MIN", defaultIdleTTL),
+		open:        open,
+		now:         time.Now,
+		onEvict:     onEvict,
+		grace:       poolLimitsFromEnv().retireGrace(),
 		retiring:    make(map[*gorm.DB]*time.Timer),
 		generations: make(map[uint64]uint64),
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/database/dialect"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -686,12 +687,19 @@ func (r *wikiRecoveryRepository) revertWikiRetrySeed(
 	if len(seeded) == 0 {
 		return
 	}
+	ctx, cancel := compensationContext(ctx)
+	defer cancel()
 	dedicated, err := dedicatedPlane(ctx, r.router, tenantID)
-	if err != nil || !dedicated {
+	if err != nil {
+		logger.Errorf(ctx, "Failed to resolve the plane to revert Wiki retry seeds of tenant %d: %v", tenantID, err)
+		return
+	}
+	if !dedicated {
 		return
 	}
 	data, err := dbForTenant(ctx, r.router, r.db, tenantID)
 	if err != nil {
+		logger.Errorf(ctx, "Failed to open the plane to revert Wiki retry seeds of tenant %d: %v", tenantID, err)
 		return
 	}
 	for _, seed := range seeded {
@@ -704,10 +712,13 @@ func (r *wikiRecoveryRepository) revertWikiRetrySeed(
 			// re-seeded the same counter.
 			query = query.Where("parse_attempt <= ?", seed.attempt)
 		}
-		_ = query.Updates(map[string]interface{}{
+		if err := query.Updates(map[string]interface{}{
 			"parse_status":           seed.status,
 			"pending_subtasks_count": gorm.Expr("pending_subtasks_count - 1"),
 			"updated_at":             time.Now().UTC(),
-		}).Error
+		}).Error; err != nil {
+			// Housekeeping Sweep A fails a document stuck in finalizing later.
+			logger.Errorf(ctx, "Failed to revert the Wiki retry seed of %s: %v", seed.id, err)
+		}
 	}
 }

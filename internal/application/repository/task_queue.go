@@ -285,9 +285,11 @@ func (r *taskPendingOpsRepository) SeedKnowledgeFinalizingWithPendingOp(
 func (r *taskPendingOpsRepository) revertFinalizingSeed(
 	ctx context.Context, knowledgeID string, op *types.TaskPendingOp, expectedSubtasks, attempt int,
 ) {
+	ctx, cancel := compensationContext(ctx)
+	defer cancel()
 	data, err := dbForTenant(ctx, r.router, r.db, op.TenantID)
 	if err != nil {
-		logger.Warnf(ctx,
+		logger.Errorf(ctx,
 			"Failed to resolve the knowledge plane to revert the finalizing seed of %s: %v", knowledgeID, err)
 		return
 	}
@@ -304,7 +306,7 @@ func (r *taskPendingOpsRepository) revertFinalizingSeed(
 			"pending_subtasks_count": 0,
 			"updated_at":             time.Now().UTC(),
 		}).Error; err != nil {
-		logger.Warnf(ctx, "Failed to revert the finalizing seed of %s: %v", knowledgeID, err)
+		logger.Errorf(ctx, "Failed to revert the finalizing seed of %s: %v", knowledgeID, err)
 	}
 }
 

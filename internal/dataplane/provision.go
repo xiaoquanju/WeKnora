@@ -179,6 +179,44 @@ func (m *Manager) requireDedicatedTenant(ctx context.Context, tenantID uint64) e
 // failed attempt leaves the workspace unconfigured and retryable. A workspace
 // whose store row already exists (active, failed or disabled) must go through
 // the admin lifecycle endpoints instead.
+// bindTimeout bounds the network work of one Bind (pre-flight checks and the
+// capability probe; migrations are bounded by connect_timeout).
+const bindTimeout = 2 * time.Minute
+
+// requireUnusedDatabase refuses a database another workspace is already bound
+// to, disabled stores included: two workspaces in one database would see each
+// other's knowledge rows through every tenant-less scan of that plane.
+// Concurrent binds of the same target are not serialized; that window is
+// accepted for an administrator-driven operation.
+func (m *Manager) requireUnusedDatabase(ctx context.Context, tenantID uint64, cfg types.ConnectionConfig) error {
+	want, err := databaseIdentity(cfg)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	var stores []types.TenantDataStore
+	if err := m.control.WithContext(ctx).Where("tenant_id <> ?", tenantID).Find(&stores).Error; err != nil {
+		return fmt.Errorf("read tenant data stores: %w", err)
+	}
+	for _, store := range stores {
+		if got, err := databaseIdentity(store.ConnectionConfig); err == nil && got == want {
+			return fmt.Errorf("%w: the database is already bound to workspace %d", ErrInvalidConfig, store.TenantID)
+		}
+	}
+	return nil
+}
+
+// databaseIdentity names the physical database a config points at.
+func databaseIdentity(cfg types.ConnectionConfig) (string, error) {
+	host, port, _, _, dbName, _, err := resolveConfig(cfg)
+	if err != nil {
+		return "", err
+	}
+	if port == "" {
+		port = "5432"
+	}
+	return strings.ToLower(host) + ":" + port + "/" + dbName, nil
+}
+
 func (m *Manager) Bind(
 	ctx context.Context, tenantID uint64, cfg types.ConnectionConfig, actor string,
 ) error {
@@ -199,13 +237,18 @@ func (m *Manager) Bind(
 	if existing > 0 {
 		return ErrAlreadyConfigured
 	}
+	if err := m.requireUnusedDatabase(ctx, tenantID, cfg); err != nil {
+		return err
+	}
 	if err := m.requireEmptyControlPlane(ctx, m.control, tenantID); err != nil {
 		return err
 	}
 
 	// The operation must finish once started so a disconnected caller does
-	// not leave a migrated database without an active store record.
-	opCtx := context.WithoutCancel(ctx)
+	// not leave a migrated database without an active store record; the
+	// timeout keeps a hanging target from holding the request forever.
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bindTimeout)
+	defer cancel()
 	if err := validateTarget(opCtx, cfg); err != nil {
 		return err
 	}
@@ -263,6 +306,11 @@ func normalizeDataPlaneConnectionConfig(cfg types.ConnectionConfig) types.Connec
 	cfg.Username = strings.TrimSpace(cfg.Username)
 	cfg.Database = strings.TrimSpace(cfg.Database)
 	cfg.SSLMode = strings.TrimSpace(cfg.SSLMode)
+	if cfg.SSLMode == "" {
+		// A workspace database is reached over the network and supplied by
+		// the workspace owner; plaintext must be an explicit choice.
+		cfg.SSLMode = "require"
+	}
 	return cfg
 }
 

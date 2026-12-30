@@ -87,7 +87,7 @@ Join knowledge bases and documents:
 - DO NOT include tenant_id in WHERE clause - it's automatically added
 - DO NOT include deleted_at filtering manually unless needed - default query already enforces deleted_at IS NULL
 - Only SELECT queries are allowed
-- knowledge_bases cannot be joined with knowledges/chunks in one statement - query them separately
+- In a workspace with isolated storage, knowledge_bases is stored apart from knowledges/chunks, so the two cannot be joined in one statement there; the tool says so and you should query them separately
 - Limit results with LIMIT clause for better performance
 - Use appropriate JOINs when querying across tables
 - All timestamps are in UTC with time zone`,
@@ -140,8 +140,8 @@ var knowledgePlaneQueryTables = map[string]bool{
 
 // errCrossPlaneQuery rejects a statement that would have to join two databases.
 var errCrossPlaneQuery = fmt.Errorf(
-	"knowledge_bases cannot be joined with knowledges/chunks: they are stored in different databases; " +
-		"query them separately",
+	"this workspace uses isolated storage: knowledge_bases and knowledges/chunks are stored in different " +
+		"databases and cannot be joined; query them separately",
 )
 
 // errMultiPlaneScope rejects a scope whose knowledge bases span several planes.
@@ -152,9 +152,11 @@ var errMultiPlaneScope = fmt.Errorf(
 // resolvePlane picks the database a validated query must run against.
 //
 // The model writes plain SQL, so routing cannot be pushed into the statement:
-// the referenced tables decide which plane owns the rows. A statement that
-// mixes control-plane and knowledge-plane tables is rejected instead of being
-// run against one database where half of its sources do not exist.
+// the referenced tables decide which plane owns the rows. On the shared plane
+// every table is in one database, so joins work as before. Only when the
+// knowledge rows live in a dedicated database is a statement that mixes
+// control-plane and knowledge-plane tables rejected, instead of being run
+// against one database where half of its sources do not exist.
 func (t *DatabaseQueryTool) resolvePlane(
 	ctx context.Context, sqlQuery string, tenantID uint64,
 ) (*gorm.DB, error) {
@@ -177,9 +179,6 @@ func (t *DatabaseQueryTool) resolvePlane(
 			return nil, fmt.Errorf("table %q is not available to this tool", name)
 		}
 	}
-	if needControl && needKnowledge {
-		return nil, errCrossPlaneQuery
-	}
 	if !needKnowledge {
 		return t.db, nil
 	}
@@ -189,6 +188,9 @@ func (t *DatabaseQueryTool) resolvePlane(
 	}
 	if owner == 0 {
 		return t.db, nil
+	}
+	if needControl {
+		return nil, errCrossPlaneQuery
 	}
 	return t.router.ForTenant(ctx, owner)
 }

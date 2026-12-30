@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -431,4 +432,15 @@ func (r *knowledgeRepository) runRootPlanes(
 		tenantID = expected.TenantID
 	}
 	return runPlaneSteps(ctx, r.router, r.db, tenantID, all...)
+}
+
+// compensationTimeout bounds one cross-database undo.
+const compensationTimeout = 30 * time.Second
+
+// compensationContext detaches an undo from the caller's cancellation: a
+// request that was cancelled half-way through a cross-plane write is exactly
+// the case whose committed half must still be undone. The timeout keeps an
+// unreachable plane from holding the goroutine forever.
+func compensationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), compensationTimeout)
 }

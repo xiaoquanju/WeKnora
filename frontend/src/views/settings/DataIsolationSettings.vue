@@ -185,7 +185,7 @@ const emptyForm = (): ConnectionForm => ({
   database: '',
   username: '',
   password: '',
-  ssl_mode: 'disable',
+  ssl_mode: 'require',
 })
 
 const form = reactive<ConnectionForm>(emptyForm())
