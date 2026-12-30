@@ -2007,6 +2007,11 @@ func initGraphSearchEvidenceRepository(
 func initRetrieveGraphRepository(
 	db *gorm.DB, router dataplane.Router,
 ) interfaces.RetrieveGraphRepository {
+	if types.GraphBackendRequested() && !types.GraphEnabled() {
+		logger.Warnf(context.Background(),
+			"GRAPH_BACKEND=postgres is ignored: the knowledge graph needs PostgreSQL (DB_DRIVER=%s)",
+			os.Getenv("DB_DRIVER"))
+	}
 	return postgresgraphRepo.NewRepository(db, router)
 }
 

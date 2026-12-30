@@ -41,3 +41,9 @@ func TestDecodeStrings(t *testing.T) {
 		t.Fatalf("empty JSON must decode to nil, got %v", got)
 	}
 }
+
+func TestEscapeLike(t *testing.T) {
+	if got := escapeLike(`a\b%c_d`); got != `a\\b\%c\_d` {
+		t.Fatalf("escapeLike() = %q", got)
+	}
+}

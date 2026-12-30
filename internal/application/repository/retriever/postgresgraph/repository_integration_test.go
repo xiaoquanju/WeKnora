@@ -189,6 +189,87 @@ func TestGraphRepositoryAcrossDataPlanes(t *testing.T) {
 	if c, err := disabled.SearchGraph(ctx, ns, "Ghost"); err != nil || c.Graph != nil {
 		t.Fatalf("disabled backend must be a no-op / unconfigured: %+v, %v", c, err)
 	}
+	// Deletion still runs with the graph switched off, so a document deleted
+	// meanwhile cannot resurface once the graph is switched back on.
+	if err := disabled.DelGraph(ctx, []types.NameSpace{ns}); err != nil {
+		t.Fatalf("disabled DelGraph: %v", err)
+	}
+	if got := countRows(t, control, "graph_nodes"); got != 0 {
+		t.Fatalf("disabled DelGraph left %d nodes", got)
+	}
+}
+
+// Concurrent writers of the same entity (two chunks of one document) must
+// both land in the chunk union: the merge happens inside ON CONFLICT, not in a
+// read-modify-write in Go.
+func TestAddGraphConcurrentChunkUnion(t *testing.T) {
+	repo, control := cleanControlPlane(t)
+	ctx := context.Background()
+	ns := types.NameSpace{KnowledgeBase: "kb-union", Knowledge: "doc-union"}
+	const writers = 16
+	errs := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			chunk := fmt.Sprintf("chunk-%02d", i)
+			errs <- repo.AddGraph(ctx, ns, []*types.GraphData{{
+				Node: []*types.GraphNode{
+					{Name: "Alice", Chunks: []string{chunk}, Attributes: []string{"person"}},
+					{Name: "Acme", Chunks: []string{chunk}},
+				},
+				Relation: []*types.GraphRelation{{Node1: "Alice", Node2: "Acme", Type: "WORKS_AT"}},
+			}})
+		}()
+	}
+	for range writers {
+		if err := <-errs; err != nil {
+			t.Fatalf("AddGraph: %v", err)
+		}
+	}
+	var row struct {
+		Chunks     int `gorm:"column:chunks"`
+		Attributes int `gorm:"column:attributes"`
+	}
+	if err := control.Raw(`SELECT jsonb_array_length(chunks) AS chunks, jsonb_array_length(attributes) AS attributes
+		FROM graph_nodes WHERE name = 'Alice'`).Scan(&row).Error; err != nil {
+		t.Fatalf("read Alice: %v", err)
+	}
+	if row.Chunks != writers || row.Attributes != 1 {
+		t.Fatalf("union lost values: chunks=%d attributes=%d", row.Chunks, row.Attributes)
+	}
+	if got := countRows(t, control, "graph_edges"); got != 1 {
+		t.Fatalf("got %d edges, want 1", got)
+	}
+}
+
+// LIKE metacharacters in a search term match literally.
+func TestGraphSearchEscapesLikePattern(t *testing.T) {
+	repo, _ := cleanControlPlane(t)
+	ctx := context.Background()
+	ns := types.NameSpace{KnowledgeBase: "kb-like", Knowledge: "doc-like"}
+	if err := repo.AddGraph(ctx, ns, []*types.GraphData{{
+		Node: []*types.GraphNode{{Name: `C:\path`}, {Name: "100%"}, {Name: "1000"}, {Name: "a_b"}, {Name: "axb"}},
+	}}); err != nil {
+		t.Fatalf("AddGraph: %v", err)
+	}
+	for term, want := range map[string][]string{
+		`C:\p`: {`C:\path`},
+		"0%":   {"100%"},
+		"a_":   {"a_b"},
+	} {
+		c, err := repo.SearchGraph(ctx, ns, term)
+		if err != nil {
+			t.Fatalf("SearchGraph %q: %v", term, err)
+		}
+		names := graphNames(c.Graph)
+		if len(names) != len(want) {
+			t.Fatalf("SearchGraph %q = %v, want %v", term, names, want)
+		}
+		for _, w := range want {
+			if !names[w] {
+				t.Fatalf("SearchGraph %q = %v, want %v", term, names, want)
+			}
+		}
+	}
 }
 
 // TestDelGraphGroupsNamespacesByPlane checks that namespaces sharing a tenant
@@ -412,8 +493,8 @@ func TestGraphSearchParity(t *testing.T) {
 	// whose source happens to be a doc-a node must not be projected.
 	aliceID := graphNodeID(0, ns.KnowledgeBase, ns.Knowledge, "Alice")
 	if err := control.Exec(`INSERT INTO graph_edges
-		(id, tenant_id, knowledge_base_id, knowledge_id, source_node_id, target_node_id, rel_type, attributes_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, '[]')`,
+		(id, tenant_id, knowledge_base_id, knowledge_id, source_node_id, target_node_id, rel_type)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		"cross-doc-edge", 0, ns.KnowledgeBase, otherDoc.Knowledge, aliceID, "missing-node", "CROSS").Error; err != nil {
 		t.Fatalf("insert out-of-scope edge: %v", err)
 	}

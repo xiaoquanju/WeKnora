@@ -111,6 +111,9 @@ app:
     GIN_MODE: release
     # -- Retrieval driver: postgres, elasticsearch_v7, elasticsearch_v8, qdrant
     RETRIEVE_DRIVER: postgres
+    # -- Knowledge graph: "postgres" stores entities and relations in the
+    # workspace's knowledge database (no separate graph service); "none" is off
+    GRAPH_BACKEND: none
     # -- Storage type: local, minio, cos, tos, s3
     STORAGE_TYPE: local
     LOCAL_STORAGE_BASE_DIR: /data/files

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -25,27 +26,51 @@ const (
 	graphSearchMaxRows      = 2000
 )
 
-const (
-	nodeUpsertSQL = `INSERT INTO graph_nodes
-		(id, tenant_id, knowledge_base_id, knowledge_id, name, attributes_json, chunks_json, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, now())
-		ON CONFLICT (tenant_id, knowledge_base_id, knowledge_id, name) DO UPDATE SET
-			attributes_json = EXCLUDED.attributes_json,
-			chunks_json = EXCLUDED.chunks_json,
+// jsonbUnion merges two JSON string arrays without duplicates: the stored
+// order is kept and unseen incoming values are appended in their own order.
+// Doing it inside ON CONFLICT makes concurrent writers of the same entity
+// commutative, so no read-before-write or external lock is needed.
+func jsonbUnion(stored, incoming string) string {
+	return `(SELECT coalesce(jsonb_agg(v ORDER BY pos), '[]'::jsonb) FROM (
+		SELECT v, min(pos) AS pos FROM (
+			SELECT v, ord AS pos FROM jsonb_array_elements(` + stored + `) WITH ORDINALITY AS a(v, ord)
+			UNION ALL
+			SELECT v, jsonb_array_length(` + stored + `) + ord
+				FROM jsonb_array_elements(` + incoming + `) WITH ORDINALITY AS b(v, ord)
+		) u GROUP BY v) d)`
+}
+
+// One statement per table and batch. Rows are inserted in ID order so every
+// writer takes row locks in the same order.
+var (
+	nodeUpsertSQL = `INSERT INTO graph_nodes AS g
+		(id, tenant_id, knowledge_base_id, knowledge_id, name, attributes, chunks)
+		SELECT t.id, ?, ?, ?, t.name, t.attributes, t.chunks
+		FROM jsonb_to_recordset(?::jsonb) AS t(id text, name text, attributes jsonb, chunks jsonb)
+		ORDER BY t.id
+		ON CONFLICT (id) DO UPDATE SET
+			attributes = ` + jsonbUnion("g.attributes", "EXCLUDED.attributes") + `,
+			chunks = ` + jsonbUnion("g.chunks", "EXCLUDED.chunks") + `,
 			updated_at = now()`
 
 	edgeUpsertSQL = `INSERT INTO graph_edges
-		(id, tenant_id, knowledge_base_id, knowledge_id, source_node_id, target_node_id, rel_type, attributes_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (tenant_id, knowledge_base_id, knowledge_id, source_node_id, target_node_id, rel_type)
-		DO UPDATE SET attributes_json = EXCLUDED.attributes_json`
+		(id, tenant_id, knowledge_base_id, knowledge_id, source_node_id, target_node_id, rel_type)
+		SELECT t.id, ?, ?, ?, t.source_node_id, t.target_node_id, t.rel_type
+		FROM jsonb_to_recordset(?::jsonb) AS t(id text, source_node_id text, target_node_id text, rel_type text)
+		ORDER BY t.id
+		ON CONFLICT (id) DO NOTHING`
 )
 
 // Repository implements both graph contracts over the routed knowledge plane.
 type Repository struct {
 	control *gorm.DB
 	router  interfaces.DataPlaneRouter
+	// enabled gates extraction and retrieval (GRAPH_BACKEND).
 	enabled bool
+	// hasTables is false on SQLite (Lite), which has no graph tables. Deletion
+	// runs whenever the tables exist, even with the graph switched off, so a
+	// document or knowledge base deleted meanwhile leaves no orphan entities.
+	hasTables bool
 }
 
 var (
@@ -56,22 +81,20 @@ var (
 // NewRepository builds a graph repository. control is the control-plane DB and
 // router resolves the plane that owns a knowledge base.
 func NewRepository(control *gorm.DB, router interfaces.DataPlaneRouter) *Repository {
-	return &Repository{control: control, router: router, enabled: types.GraphEnabled()}
+	hasTables := control != nil && control.Dialector.Name() == "postgres"
+	return &Repository{
+		control:   control,
+		router:    router,
+		enabled:   hasTables && types.GraphEnabled(),
+		hasTables: hasTables,
+	}
 }
 
 // plane resolves the database that holds ns.KnowledgeBase's knowledge data.
 // A routing error is always returned: falling back to the control plane would
 // read or write an isolated tenant's graph in the wrong database.
 func (r *Repository) plane(ctx context.Context, ns types.NameSpace) (*gorm.DB, uint64, error) {
-	if !r.enabled {
-		// Mirror the old nil-driver behaviour: extraction and deletion become
-		// no-ops and graph-search returns "backend is not configured" (503).
-		return nil, 0, nil
-	}
 	if r.router == nil {
-		if r.control == nil {
-			return nil, 0, fmt.Errorf("control plane database is not configured")
-		}
 		return r.control.WithContext(ctx), 0, nil
 	}
 	db, tenantID, err := r.router.ForKnowledgeBase(ctx, ns.KnowledgeBase)
@@ -88,8 +111,8 @@ type nodeRow struct {
 	ID             string `gorm:"column:id"`
 	Name           string `gorm:"column:name"`
 	KnowledgeID    string `gorm:"column:knowledge_id"`
-	AttributesJSON string `gorm:"column:attributes_json"`
-	ChunksJSON     string `gorm:"column:chunks_json"`
+	AttributesJSON string `gorm:"column:attributes"`
+	ChunksJSON     string `gorm:"column:chunks"`
 }
 
 type edgeRow struct {
@@ -101,34 +124,28 @@ type edgeRow struct {
 }
 
 type nodeInput struct {
-	id         string
-	name       string
-	knowledge  string
-	attributes []string
-	chunks     []string
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Attributes []string `json:"attributes"`
+	Chunks     []string `json:"chunks"`
 }
 
 type edgeInput struct {
-	id           string
-	knowledge    string
-	sourceNodeID string
-	targetNodeID string
-	relType      string
-	attributes   []string
+	ID           string `json:"id"`
+	SourceNodeID string `json:"source_node_id"`
+	TargetNodeID string `json:"target_node_id"`
+	RelType      string `json:"rel_type"`
 }
 
-// AddGraph upserts nodes and edges. Writing in a stable (sorted by ID) order
-// keeps one lock order across concurrent chunk-extract workers.
+// AddGraph upserts the nodes and edges of one batch (one chunk) in a single
+// transaction: one statement for nodes, then one for edges.
 func (r *Repository) AddGraph(ctx context.Context, ns types.NameSpace, graphs []*types.GraphData) error {
+	if !r.enabled || len(graphs) == 0 {
+		return nil
+	}
 	db, tenantID, err := r.plane(ctx, ns)
 	if err != nil {
 		return err
-	}
-	if db == nil {
-		return nil
-	}
-	if len(graphs) == 0 {
-		return nil
 	}
 	knowledgeID := ns.Knowledge
 	nodes := map[string]*nodeInput{}
@@ -141,11 +158,11 @@ func (r *Repository) AddGraph(ctx context.Context, ns types.NameSpace, graphs []
 		id := graphNodeID(tenantID, ns.KnowledgeBase, knowledgeID, name)
 		n := nodes[id]
 		if n == nil {
-			n = &nodeInput{id: id, name: name, knowledge: knowledgeID}
+			n = &nodeInput{ID: id, Name: name, Attributes: []string{}, Chunks: []string{}}
 			nodes[id] = n
 		}
-		n.attributes = mergeUnique(n.attributes, attributes)
-		n.chunks = mergeUnique(n.chunks, chunks)
+		n.Attributes = mergeUnique(n.Attributes, attributes)
+		n.Chunks = mergeUnique(n.Chunks, chunks)
 		return id
 	}
 
@@ -172,66 +189,42 @@ func (r *Repository) AddGraph(ctx context.Context, ns types.NameSpace, graphs []
 			sourceID := addNode(rel.Node1, nil, nil)
 			targetID := addNode(rel.Node2, nil, nil)
 			id := graphEdgeID(tenantID, ns.KnowledgeBase, knowledgeID, sourceID, targetID, rel.Type)
-			edges[id] = &edgeInput{
-				id: id, knowledge: knowledgeID,
-				sourceNodeID: sourceID, targetNodeID: targetID,
-				relType: rel.Type, attributes: []string{},
-			}
+			edges[id] = &edgeInput{ID: id, SourceNodeID: sourceID, TargetNodeID: targetID, RelType: rel.Type}
 		}
 	}
-
-	// Merge chunk/attribute unions with what is already stored.
-	var existing []nodeRow
-	if err := db.Table("graph_nodes").
-		Select("id, name, attributes_json, chunks_json").
-		Where("tenant_id = ? AND knowledge_base_id = ? AND knowledge_id = ?", tenantID, ns.KnowledgeBase, knowledgeID).
-		Scan(&existing).Error; err != nil {
-		return fmt.Errorf("read existing graph nodes: %w", err)
+	if len(nodes) == 0 {
+		return nil
 	}
-	for _, row := range existing {
-		n := nodes[row.ID]
-		if n == nil {
-			continue
-		}
-		n.attributes = mergeUnique(n.attributes, decodeStrings(row.AttributesJSON))
-		n.chunks = mergeUnique(n.chunks, decodeStrings(row.ChunksJSON))
+	nodeJSON, err := json.Marshal(sortedValues(nodes))
+	if err != nil {
+		return fmt.Errorf("encode graph nodes: %w", err)
 	}
-
+	edgeJSON, err := json.Marshal(sortedValues(edges))
+	if err != nil {
+		return fmt.Errorf("encode graph edges: %w", err)
+	}
 	return db.Transaction(func(tx *gorm.DB) error {
-		for _, id := range sortedKeys(nodes) {
-			n := nodes[id]
-			attributes, err := json.Marshal(n.attributes)
-			if err != nil {
-				return err
-			}
-			chunks, err := json.Marshal(n.chunks)
-			if err != nil {
-				return err
-			}
-			if err := tx.Exec(nodeUpsertSQL, n.id, tenantID, ns.KnowledgeBase, n.knowledge,
-				n.name, string(attributes), string(chunks)).Error; err != nil {
-				return fmt.Errorf("upsert graph node: %w", err)
-			}
+		if err := tx.Exec(nodeUpsertSQL, tenantID, ns.KnowledgeBase, knowledgeID, string(nodeJSON)).Error; err != nil {
+			return fmt.Errorf("upsert graph nodes: %w", err)
 		}
-		for _, id := range sortedKeys(edges) {
-			e := edges[id]
-			attributes, err := json.Marshal(e.attributes)
-			if err != nil {
-				return err
-			}
-			if err := tx.Exec(edgeUpsertSQL, e.id, tenantID, ns.KnowledgeBase, e.knowledge,
-				e.sourceNodeID, e.targetNodeID, e.relType, string(attributes)).Error; err != nil {
-				return fmt.Errorf("upsert graph edge: %w", err)
-			}
+		if len(edges) == 0 {
+			return nil
+		}
+		if err := tx.Exec(edgeUpsertSQL, tenantID, ns.KnowledgeBase, knowledgeID, string(edgeJSON)).Error; err != nil {
+			return fmt.Errorf("upsert graph edges: %w", err)
 		}
 		return nil
 	})
 }
 
-// DelGraph removes graph data in the plane that owns each namespace. Adjacent
-// namespaces on the same tenant plane share one transaction; a transaction is
-// never opened across two planes.
+// DelGraph removes graph data in the plane that owns each namespace. It runs
+// even when the graph is switched off. Namespaces on the same plane share one
+// transaction; a transaction is never opened across two planes. Nodes are
+// deleted before edges, the same table order AddGraph writes in.
 func (r *Repository) DelGraph(ctx context.Context, namespaces []types.NameSpace) error {
+	if !r.hasTables {
+		return nil
+	}
 	type deleteScope struct {
 		filter string
 		args   []any
@@ -245,9 +238,6 @@ func (r *Repository) DelGraph(ctx context.Context, namespaces []types.NameSpace)
 		db, tenantID, err := r.plane(ctx, ns)
 		if err != nil {
 			return err
-		}
-		if db == nil {
-			continue
 		}
 		filter := "tenant_id = ? AND knowledge_base_id = ?"
 		args := []any{tenantID, ns.KnowledgeBase}
@@ -271,11 +261,11 @@ func (r *Repository) DelGraph(ctx context.Context, namespaces []types.NameSpace)
 		g := groups[key]
 		if err := g.db.Transaction(func(tx *gorm.DB) error {
 			for _, scope := range g.scopes {
-				if err := tx.Exec("DELETE FROM graph_edges WHERE "+scope.filter, scope.args...).Error; err != nil {
-					return fmt.Errorf("delete graph edges: %w", err)
-				}
 				if err := tx.Exec("DELETE FROM graph_nodes WHERE "+scope.filter, scope.args...).Error; err != nil {
 					return fmt.Errorf("delete graph nodes: %w", err)
+				}
+				if err := tx.Exec("DELETE FROM graph_edges WHERE "+scope.filter, scope.args...).Error; err != nil {
+					return fmt.Errorf("delete graph edges: %w", err)
 				}
 			}
 			return nil
@@ -288,7 +278,11 @@ func (r *Repository) DelGraph(ctx context.Context, namespaces []types.NameSpace)
 
 // SearchNode returns a bounded one-hop neighbourhood for the entity names.
 func (r *Repository) SearchNode(ctx context.Context, ns types.NameSpace, nodes []string) (*types.GraphData, error) {
-	graph, _, err := r.search(ctx, ns, nodes, graphSearchMaxSeedNodes, graphSearchMaxRows, true)
+	graph, reasons, err := r.search(ctx, ns, nodes, graphSearchMaxSeedNodes, graphSearchMaxRows, true)
+	if err == nil && len(reasons) > 0 {
+		logger.Warnf(ctx, "[GraphSearch] knowledge base %s: graph neighbourhood truncated (%s)",
+			ns.KnowledgeBase, strings.Join(reasons, ", "))
+	}
 	return graph, err
 }
 
@@ -328,24 +322,25 @@ func (r *Repository) search(
 		return graph, nil, nil
 	}
 
+	if !r.enabled {
+		// No graph: graph search reports "backend is not configured" (503).
+		return nil, nil, nil
+	}
 	db, tenantID, err := r.plane(ctx, ns)
 	if err != nil {
 		return nil, nil, err
-	}
-	if db == nil {
-		return nil, nil, nil
 	}
 
 	// pg_trgm GIN serves the LIKE candidate filter; strpos rechecks the
 	// case-sensitive substring contract (pg_trgm folds case).
 	likeParts, exactParts := make([]string, 0, len(clean)), make([]string, 0, len(clean))
 	for range clean {
-		likeParts = append(likeParts, "n.name LIKE ?")
+		likeParts = append(likeParts, `n.name LIKE ? ESCAPE '\'`)
 	}
 	for range clean {
 		exactParts = append(exactParts, "strpos(n.name, ?) > 0")
 	}
-	seedSQL := `SELECT n.id, n.name, n.knowledge_id, n.attributes_json, n.chunks_json
+	seedSQL := `SELECT n.id, n.name, n.knowledge_id, n.attributes, n.chunks
 		FROM graph_nodes n
 		WHERE n.tenant_id = ? AND n.knowledge_base_id = ?`
 	// Bind values in exactly the order the placeholders appear in seedSQL.
@@ -369,7 +364,7 @@ func (r *Repository) search(
 		length(n.name), n.name, n.knowledge_id, n.id
 		LIMIT ?`
 	for _, t := range clean {
-		args = append(args, "%"+t+"%")
+		args = append(args, "%"+escapeLike(t)+"%")
 	}
 	for _, t := range clean {
 		args = append(args, t)
@@ -435,7 +430,7 @@ func (r *Repository) search(
 		ids = append(ids, e.SourceNodeID, e.TargetNodeID)
 	}
 	ids = uniqueStrings(ids)
-	nodeSQL := `SELECT id, name, knowledge_id, attributes_json, chunks_json
+	nodeSQL := `SELECT id, name, knowledge_id, attributes, chunks
 		FROM graph_nodes
 		WHERE tenant_id = ? AND knowledge_base_id = ?`
 	nodeArgs := []any{tenantID, ns.KnowledgeBase}
@@ -534,11 +529,21 @@ func decodeStrings(raw string) []string {
 	return out
 }
 
-func sortedKeys[T any](m map[string]T) []string {
+// sortedValues returns the map values ordered by key (the row ID).
+func sortedValues[T any](m map[string]*T) []*T {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	return keys
+	out := make([]*T, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m[k])
+	}
+	return out
 }
+
+// escapeLike makes a search term match literally inside LIKE ... ESCAPE '\'.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeLike(s string) string { return likeEscaper.Replace(s) }
