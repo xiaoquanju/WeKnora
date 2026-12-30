@@ -102,8 +102,8 @@ func NewTenantHandler(
 type createTenantRequest struct {
 	Name        string `json:"name" binding:"required,min=1,max=128"`
 	Description string `json:"description" binding:"max=512"`
-	// KnowledgeDataPlaneMode is optional and defaults to the caller's
-	// account preference (otherwise shared). A dedicated workspace starts
+	// KnowledgeDataPlaneMode is optional; empty means shared. Every
+	// workspace states its own mode, nothing is inherited. A dedicated workspace starts
 	// unconfigured; its PostgreSQL connection is supplied later through
 	// the data-plane settings endpoint.
 	KnowledgeDataPlaneMode types.KnowledgeDataPlaneMode `json:"knowledge_data_plane_mode,omitempty"`
@@ -429,6 +429,32 @@ func (h *TenantHandler) CreateTenant(c *gin.Context) {
 		return
 	}
 
+	// Bind the dedicated data plane before anything else hangs off the new
+	// workspace. It already exists in dedicated mode without a store row, so
+	// its knowledge plane is closed until Bind succeeds, and a failure only
+	// has the workspace row itself to undo (no membership, no default tenant).
+	if dataPlaneConfig != nil {
+		if err := h.dataPlaneManager.Bind(ctx, createdTenant.ID, *dataPlaneConfig, caller.ID); err != nil {
+			logger.Errorf(ctx, "Failed to bind dedicated data plane for tenant %d: %v — rolling back",
+				createdTenant.ID, err)
+			// The rollback must survive a caller that disconnected while the
+			// external PostgreSQL was being migrated.
+			rollbackCtx := context.WithoutCancel(ctx)
+			if delErr := h.service.DeleteTenant(rollbackCtx, createdTenant.ID); delErr != nil {
+				logger.Errorf(rollbackCtx,
+					"Rollback DeleteTenant failed for tenant %d: %v", createdTenant.ID, delErr)
+			}
+			// The raw error can carry the target host, user name and DSN
+			// fragments from the migration or probe; it stays in the log.
+			if stderrors.Is(err, dataplane.ErrInvalidConfig) {
+				c.Error(errors.NewValidationError("invalid connection configuration"))
+				return
+			}
+			c.Error(errors.NewInternalServerError("Failed to bind dedicated data plane"))
+			return
+		}
+	}
+
 	// Bootstrap an Owner membership so the caller immediately has full
 	// control over the tenant they just created. We MUST roll the tenant
 	// back if this fails: without a membership row the new tenant is
@@ -521,40 +547,6 @@ func (h *TenantHandler) CreateTenant(c *gin.Context) {
 		createdTenant.ID,
 		secutils.SanitizeForLog(createdTenant.Name),
 	)
-
-	// Bind the dedicated data plane in the same request. The workspace already
-	// exists in dedicated mode without a store row, so its knowledge plane is
-	// closed until Bind succeeds; a failure leaves nothing to undo except the
-	// workspace itself.
-	if dataPlaneConfig != nil {
-		if err := h.dataPlaneManager.Bind(ctx, createdTenant.ID, *dataPlaneConfig, caller.ID); err != nil {
-			logger.Errorf(ctx, "Failed to bind dedicated data plane for tenant %d: %v — rolling back",
-				createdTenant.ID, err)
-			// The rollback must survive a caller that disconnected while the
-			// external PostgreSQL was being migrated, and it must drop the
-			// Owner membership as well: a membership row for a deleted
-			// workspace still counts against the self-service quota.
-			rollbackCtx := context.WithoutCancel(ctx)
-			if h.memberService != nil && !platformCaller {
-				if rmErr := h.memberService.RemoveMember(rollbackCtx, caller.ID, createdTenant.ID); rmErr != nil {
-					logger.Errorf(rollbackCtx,
-						"Rollback RemoveMember failed for tenant %d: %v", createdTenant.ID, rmErr)
-				}
-			}
-			if delErr := h.service.DeleteTenant(rollbackCtx, createdTenant.ID); delErr != nil {
-				logger.Errorf(rollbackCtx,
-					"Rollback DeleteTenant failed for tenant %d: %v", createdTenant.ID, delErr)
-			}
-			// The raw error can carry the target host, user name and DSN
-			// fragments from the migration or probe; it stays in the log.
-			if stderrors.Is(err, dataplane.ErrInvalidConfig) {
-				c.Error(errors.NewValidationError("invalid connection configuration"))
-				return
-			}
-			c.Error(errors.NewInternalServerError("Failed to bind dedicated data plane"))
-			return
-		}
-	}
 
 	// data carries the created tenant. When the legacy auto-create-key
 	// behaviour is enabled we embed the plaintext token as data.api_key so
