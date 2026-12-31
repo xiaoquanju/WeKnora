@@ -628,6 +628,8 @@ export default {
       schemaVersion: 'Schema version',
       upgradeError: 'Schema upgrade',
       upgradeErrorValue: 'Upgrade failed; ask an administrator to check the server log',
+      upgradeStuckValue: 'Upgrade stopped partway through migration {version}; an administrator must repair the database and run the upgrade again',
+      upgradeRetryValue: 'Upgrade failed; it will be retried automatically at {time}',
       lastCheckedAt: 'Last checked',
       noTenant: 'The current workspace could not be determined.',
       loadFailed: 'Failed to load data isolation configuration',

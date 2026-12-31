@@ -383,6 +383,10 @@ export interface DataPlaneCapabilities {
   schema_dirty?: boolean
   /** Set when the last schema upgrade failed; details are in the server log. */
   upgrade_error?: string
+  /** Consecutive failed upgrades since the last success. */
+  upgrade_attempts?: number
+  /** When a failed upgrade is retried automatically; absent when it needs an administrator (schema_dirty). */
+  next_upgrade_at?: string
 }
 
 export interface TenantDataPlaneStatus {

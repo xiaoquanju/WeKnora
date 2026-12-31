@@ -2,8 +2,11 @@ package dataplane
 
 import (
 	"context"
+	"errors"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -228,4 +231,251 @@ func TestUpgradeAllSplitsPlanesAcrossReplicas(t *testing.T) {
 		}
 	}
 	require.Zero(t, stale)
+}
+
+// stubPlaneOps swaps the external PostgreSQL work for the retry tests and
+// counts migration attempts.
+type stubPlaneOps struct {
+	mu       sync.Mutex
+	attempts int
+	fail     bool
+	dirty    bool
+}
+
+func (s *stubPlaneOps) install(t *testing.T) {
+	t.Helper()
+	oldMigrate, oldProbe, oldState, oldClaim := runDataPlaneMigrations, probeDataPlaneCapabilities, readDataPlaneSchemaState, claimUpgrade
+	t.Cleanup(func() {
+		runDataPlaneMigrations, probeDataPlaneCapabilities = oldMigrate, oldProbe
+		readDataPlaneSchemaState, claimUpgrade = oldState, oldClaim
+	})
+	runDataPlaneMigrations = func(string) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.attempts++
+		if s.fail {
+			return errors.New("dial tcp: connection refused")
+		}
+		return nil
+	}
+	probeDataPlaneCapabilities = func(context.Context, types.ConnectionConfig) (types.DataPlaneCapabilities, error) {
+		return types.DataPlaneCapabilities{SchemaVersion: dataPlaneSchemaVersion}, nil
+	}
+	readDataPlaneSchemaState = func(types.ConnectionConfig) (uint, bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.dirty {
+			return dataPlaneSchemaVersion, true, nil
+		}
+		return dataPlaneSchemaVersion - 1, false, nil
+	}
+	claimUpgrade = func(context.Context, *gorm.DB, uint64) (func(), bool, error) {
+		return func() {}, true, nil
+	}
+}
+
+func (s *stubPlaneOps) set(fail, dirty bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail, s.dirty = fail, dirty
+}
+
+func (s *stubPlaneOps) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attempts
+}
+
+func seedStalePlane(t *testing.T, control *gorm.DB, id uint64) {
+	t.Helper()
+	require.NoError(t, control.Create(&types.Tenant{
+		ID: id, Name: "t", KnowledgeDataPlaneMode: types.KnowledgeDataPlaneDedicated,
+	}).Error)
+	require.NoError(t, control.Create(&types.TenantDataStore{
+		TenantID: id, Status: types.DataStoreActive,
+		Capabilities:     types.DataPlaneCapabilities{SchemaVersion: dataPlaneSchemaVersion - 1},
+		ConnectionConfig: types.ConnectionConfig{Host: "db", Username: "u", Database: "d"},
+	}).Error)
+}
+
+func readCaps(t *testing.T, control *gorm.DB, id uint64) types.DataPlaneCapabilities {
+	t.Helper()
+	var store types.TenantDataStore
+	require.NoError(t, control.Where("tenant_id = ?", id).First(&store).Error)
+	return store.Capabilities
+}
+
+// TestTransientUpgradeFailureRetriesWithBackoff: an unreachable plane is not
+// retried before its backoff, is retried after it with a doubled backoff, and
+// a success clears the retry state.
+func TestTransientUpgradeFailureRetriesWithBackoff(t *testing.T) {
+	m, _, control := setupBarrierTest(t)
+	ctx := context.Background()
+	ops := &stubPlaneOps{}
+	ops.install(t)
+	seedStalePlane(t, control, 7)
+
+	ops.set(true, false)
+	before := time.Now().UTC()
+	m.UpgradeAll(ctx)
+	caps := readCaps(t, control, 7)
+	require.Equal(t, 1, ops.count())
+	require.Equal(t, 1, caps.UpgradeAttempts)
+	require.False(t, caps.SchemaDirty)
+	require.NotEmpty(t, caps.UpgradeError)
+	require.NotNil(t, caps.NextUpgradeAt)
+	require.WithinDuration(t, before.Add(time.Minute), *caps.NextUpgradeAt, 5*time.Second)
+
+	m.UpgradeAll(ctx)
+	require.Equal(t, 1, ops.count(), "not retried before the backoff has passed")
+
+	past := time.Now().UTC().Add(-time.Second)
+	caps.NextUpgradeAt = &past
+	require.NoError(t, control.Model(&types.TenantDataStore{}).Where("tenant_id = ?", 7).
+		Update("capabilities", caps).Error)
+	before = time.Now().UTC()
+	m.UpgradeAll(ctx)
+	caps = readCaps(t, control, 7)
+	require.Equal(t, 2, ops.count(), "retried once the backoff has passed")
+	require.Equal(t, 2, caps.UpgradeAttempts)
+	require.WithinDuration(t, before.Add(2*time.Minute), *caps.NextUpgradeAt, 5*time.Second)
+
+	ops.set(false, false)
+	caps.NextUpgradeAt = &past
+	require.NoError(t, control.Model(&types.TenantDataStore{}).Where("tenant_id = ?", 7).
+		Update("capabilities", caps).Error)
+	m.UpgradeAll(ctx)
+	caps = readCaps(t, control, 7)
+	require.Equal(t, 3, ops.count())
+	require.True(t, schemaCurrent(caps))
+	require.Zero(t, caps.UpgradeAttempts)
+	require.Nil(t, caps.NextUpgradeAt)
+}
+
+// TestDirtyUpgradeFailureNeedsAnOperator: a migration that failed partway
+// leaves the plane dirty. The sweep stops retrying it and says where it
+// stopped; the admin action still runs immediately.
+func TestDirtyUpgradeFailureNeedsAnOperator(t *testing.T) {
+	m, _, control := setupBarrierTest(t)
+	ctx := context.Background()
+	ops := &stubPlaneOps{}
+	ops.install(t)
+	seedStalePlane(t, control, 8)
+
+	ops.set(true, true)
+	m.UpgradeAll(ctx)
+	caps := readCaps(t, control, 8)
+	require.Equal(t, 1, ops.count())
+	require.True(t, caps.SchemaDirty)
+	require.Equal(t, dataPlaneSchemaVersion, caps.SchemaVersion)
+	require.False(t, caps.RetrieverReady)
+	require.Nil(t, caps.NextUpgradeAt, "no automatic retry for a dirty plane")
+	require.Contains(t, caps.UpgradeError, "partway through migration")
+
+	m.UpgradeAll(ctx)
+	require.Equal(t, 1, ops.count(), "the sweep leaves a dirty plane alone")
+
+	// The operator repaired the database and cleared the dirty flag.
+	ops.set(false, false)
+	_, err := m.Upgrade(ctx, 8)
+	require.NoError(t, err)
+	require.Equal(t, 2, ops.count())
+	caps = readCaps(t, control, 8)
+	require.True(t, schemaCurrent(caps))
+	require.False(t, caps.SchemaDirty)
+}
+
+// TestUnreadableSchemaStateCountsAsTransient: when the plane cannot even be
+// asked for its migration state (it is down), the failure is retried.
+func TestUnreadableSchemaStateCountsAsTransient(t *testing.T) {
+	store := &types.TenantDataStore{TenantID: 9}
+	old := readDataPlaneSchemaState
+	t.Cleanup(func() { readDataPlaneSchemaState = old })
+	readDataPlaneSchemaState = func(types.ConnectionConfig) (uint, bool, error) {
+		return 0, false, errors.New("dial tcp: i/o timeout")
+	}
+	caps := failedUpgradeCapabilities(context.Background(), store, time.Now().UTC())
+	require.NotNil(t, caps.NextUpgradeAt)
+	require.False(t, caps.SchemaDirty)
+}
+
+func TestUpgradeBackoff(t *testing.T) {
+	for attempts, want := range map[int]time.Duration{
+		1: time.Minute, 2: 2 * time.Minute, 3: 4 * time.Minute,
+		6: 32 * time.Minute, 7: time.Hour, 1000: time.Hour,
+	} {
+		require.Equal(t, want, upgradeBackoff(attempts), "attempts=%d", attempts)
+	}
+}
+
+// TestRunUpgradesSweepsUntilCancelled: a plane that falls behind after
+// startup is picked up by a later sweep, and the loop exits on cancel.
+func TestRunUpgradesSweepsUntilCancelled(t *testing.T) {
+	m, _, control := setupBarrierTest(t)
+	ops := &stubPlaneOps{}
+	ops.install(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.RunUpgrades(ctx, 10*time.Millisecond)
+	}()
+
+	seedStalePlane(t, control, 11)
+	require.Eventually(t, func() bool { return schemaCurrent(readCaps(t, control, 11)) },
+		2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunUpgrades did not stop after cancel")
+	}
+}
+
+func TestUpgradeIntervalFromEnv(t *testing.T) {
+	t.Setenv("DATA_PLANE_UPGRADE_INTERVAL_MIN", "")
+	require.Equal(t, defaultUpgradeInterval, UpgradeInterval())
+	t.Setenv("DATA_PLANE_UPGRADE_INTERVAL_MIN", "1")
+	require.Equal(t, time.Minute, UpgradeInterval())
+}
+
+// TestFailedUpgradeClassifiesRealDirtyPlane runs the real migration and
+// schema-state reads against PostgreSQL: a plane left dirty by a failed
+// migration is refused by golang-migrate and recorded as needing an operator.
+// Opt-in: set WEKNORA_DATAPLANE_TEST_PG_URL to an empty, disposable database
+// that meets the data plane prerequisites (pgvector and pg_search).
+func TestFailedUpgradeClassifiesRealDirtyPlane(t *testing.T) {
+	dsn := os.Getenv("WEKNORA_DATAPLANE_TEST_PG_URL")
+	if dsn == "" {
+		t.Skip("WEKNORA_DATAPLANE_TEST_PG_URL is not set")
+	}
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+	password, _ := u.User.Password()
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+	cfg := types.ConnectionConfig{
+		Host: u.Hostname(), Port: port, Username: u.User.Username(), Password: password,
+		Database: strings.TrimPrefix(u.Path, "/"), SSLMode: u.Query().Get("sslmode"),
+	}
+	migrateURL, err := MigrateURL(cfg)
+	require.NoError(t, err)
+	require.NoError(t, migrateDataPlane(migrateURL))
+
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.Exec("UPDATE dataplane_schema_migrations SET dirty = true").Error)
+	t.Cleanup(func() { _ = db.Exec("UPDATE dataplane_schema_migrations SET dirty = false").Error })
+
+	require.Error(t, migrateDataPlane(migrateURL), "golang-migrate refuses a dirty database")
+	store := &types.TenantDataStore{TenantID: 1, ConnectionConfig: cfg}
+	caps := failedUpgradeCapabilities(context.Background(), store, time.Now().UTC())
+	require.True(t, caps.SchemaDirty)
+	require.Equal(t, dataPlaneSchemaVersion, caps.SchemaVersion)
+	require.Nil(t, caps.NextUpgradeAt)
+	require.False(t, upgradeDue(caps, time.Now().UTC().Add(24*time.Hour)))
 }

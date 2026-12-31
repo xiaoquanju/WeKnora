@@ -188,7 +188,7 @@
   - `versioned/000151`：图谱表（共享空间）。
 - `RunDataPlaneMigrations` 只应用数据面组，**版本记在单独的 `dataplane_schema_migrations` 表**，不写进程级迁移状态，**不自动恢复 dirty**（D16）。`dataPlaneSchemaVersion = 5`。
 - `Capabilities` 在迁移之后探测：`retriever_ready = has_vector && bm25_dialect != "" && has_bm25_index && schema_version >= 5 && !schema_dirty`。字段含义见 `pg-textsearch-multilingual.md` §4.6。
-- **升级**（D22）：服务启动后在后台把落后的 `active` 独立库迁到最新版本（多副本在主库上认领、分摊，单副本并发 `DATA_PLANE_UPGRADE_CONCURRENCY`）；管理端 `upgrade` 动作和 `enable` 也会迁移。失败时库继续按旧 schema 服务，能力信息里记 `upgrade_error`。
+- **升级**（D22）：服务启动后在后台把落后的 `active` 独立库迁到最新版本（多副本在主库上认领、分摊，单副本并发 `DATA_PLANE_UPGRADE_CONCURRENCY`），之后每 `DATA_PLANE_UPGRADE_INTERVAL_MIN` 巡检一次，重试到期的失败库；管理端 `upgrade` 动作和 `enable` 也会迁移。失败时库继续按旧 schema 服务，能力信息里记 `upgrade_error`。
 - 静态等价性测试逐表比对两条链的列集合（D16）。
 - **演进规则**：给知识面表加列、加索引时，在 `migrations/dataplane/` **追加**新迁移并把 `dataPlaneSchemaVersion` 提到同一版本号；新迁移会在下次启动时自动应用到已绑定的库。`TestDataPlaneSchemaVersionIsLastMigration` 断言常量等于迁移组的最后版本，`TestDataPlaneMigrationGroupLoads` 列出整个迁移组，追加迁移时同步补上名字。
 
@@ -222,7 +222,7 @@
 | 文档进度列表（平台管理员的跨空间读） | 打不开的平面跳过，响应里用 `unavailable_tenants` 列出这些空间，前端提示「以下空间暂不可用」；单个文档详情所在平面不可用时返回错误 |
 | housekeeping 各项清扫、启动 pending 重置（平台级维护） | 单个平面不可用或查询失败 → 告警并跳过该平面，其余继续；独立平面上的写条件额外带 `tenant_id` |
 | `dedicated` 空间尚未绑定连接 | 知识面整体失败关闭（`ErrStoreMissing`），直到 `Bind` 成功；平台级扫描不列出它 |
-| 独立库升级失败 | 继续按旧 schema 服务，能力信息记 `upgrade_error`（固定文案，细节在日志）；依赖新表的功能在该空间报错，直到升级成功 |
+| 独立库升级失败 | 继续按旧 schema 服务，能力信息记 `upgrade_error`（固定文案，细节在日志）；依赖新表的功能在该空间报错，直到升级成功。临时故障按 1 分钟起、最长 1 小时的退避自动重试；迁移中途失败（dirty）不自动重试，等管理员修复 |
 | 解析任务超出空间并发份额 | 延后重试，不消耗重试次数；最后一次尝试强制放行 |
 | 数据平面接口（空间级与管理端） | 见 3.9 的统一错误映射；其他错误只记日志、返回通用文案 |
 | 绑定失败 | 不落 store 行，空间保持隔离、未配置状态，可修正配置后重试；外部 PG 上已建对象不清理（5 第 4 条） |
@@ -430,24 +430,32 @@
 - **为什么不做 Redis 广播失效**：唯一会改变"写入落在哪个库"的转换已不存在。`disable` / `enable` / `probe` / `upgrade` / 删除在其他副本上最多滞后一个 TTL，期间访问的是同一份数据或被拒绝，不会写错库。广播只能缩短窗口、不改变正确性，却要引入常驻订阅、重连处理。若将来产品要求"停用必须全网立即生效"，再单独给 `disable` 加。
 - **代价**：`dedicated` 空间在绑定成功前完全不可用，这是"消除窗口"的必然结果。
 
-#### D22 独立库在启动时自动升级
+#### D22 独立库自动升级与失败重试
 
 - **问题**：独立库只在绑定时跑过一次迁移，之后永远停在当时的版本。新版本给知识面加表（例如 `000005_pg_graph`）后，已绑定的库会在运行时报 `relation does not exist`。
 - **决策**：`Manager.Upgrade(tenant)` = 迁移到最新版本 + 重新探测 + 写回能力 + 失效。三个触发点：
-  1. 服务启动后后台执行 `UpgradeAll`（每个副本都执行，不阻塞启动，SQLite 部署不执行）：
-     - 只挑「记录的 schema 版本落后、dirty 或上次升级失败」的 `active` store；已是最新的不连库，没有新迁移的重启只花一次主库查询；
+  1. 后台巡检 `RunUpgrades`（每个副本都执行，不阻塞启动，SQLite 部署不执行）：启动时立即跑一次 `UpgradeAll`，之后每 `DATA_PLANE_UPGRADE_INTERVAL_MIN`（默认 5 分钟）再跑一次：
+     - 只挑「到期」的 `active` store（`upgradeDue`）：记录的 schema 落后或上次升级失败，**不是 dirty**，并且已过 `next_upgrade_at`。已是最新的不连库，没有到期的巡检只花一次主库查询；
      - 打乱顺序，单副本最多 `DATA_PLANE_UPGRADE_CONCURRENCY`（默认 32）个库同时迁移；
      - 迁某个库前先在**主库**上 `pg_try_advisory_lock(hashtextextended('weknora.dataplane.upgrade:<tenant>', 0))` 认领：拿到才迁，拿不到说明别的副本正在迁，直接跳过；认领后重读 store，别的副本已完成或已被停用的也跳过。锁挂在一条固定连接上，副本挂掉时随连接释放；
   2. 管理端 `upgrade` 动作（不看记录的版本，直接迁，用于从旧备份恢复的库）；
   3. `enable`。
   失败时**不改 store 状态**：保留上一次的能力快照，额外写 `upgrade_error`（固定文案，细节只进日志），库继续按旧 schema 服务。`Bind` / `Enable` 只有 schema 达到当前版本且不 dirty 才写 `active`。
+  失败后先读一次目标库的迁移状态，按两类处理（`failedUpgradeCapabilities`）：
+  - **dirty**（某个迁移已经开始执行、中途失败）：记 `schema_dirty` 和停在的版本，`upgrade_error` 写明「停在第 N 个迁移、需要修复」，**不安排自动重试**（`next_upgrade_at` 为空），巡检跳过它；
+  - **其他**（连不上、超时、探测失败，或连迁移状态都读不到）：按临时故障处理，`upgrade_attempts` 加一，`next_upgrade_at = now + 1 分钟 × 2^(次数-1)`，最长 1 小时；
+  - 任何一次成功都会写入新的能力快照，次数和下次时间一并清掉。管理端 `upgrade` 不看退避和 dirty，点了立即执行。
+  - 设置页按这两类显示：「升级失败，系统会在 X 自动重试」或「升级在第 N 个迁移中途失败，需要管理员修复后再执行升级」。
+  - 修复 dirty 库：查日志定位失败的迁移，在目标库上确认这个迁移实际生效到哪一步。PG 的 DDL 在事务里，没生效就 `UPDATE dataplane_schema_migrations SET version = N-1, dirty = false`；已经生效就补完剩下的语句后 `SET version = N, dirty = false`。然后在管理端执行 `upgrade`。
 - **为什么**：
   - 启动是新代码第一次运行的时机，在这里把库带到代码期望的版本最自然；后台执行，一个客户库慢或挂不影响服务起来。
   - 每个独立库是单独的库、多半在单独的实例上，迁移主要耗在网络上，适合并发；N 个副本靠主库上的认领**分摊**这些库，总并发约为 N × 单副本并发，每个库只迁一次。
   - 不用 golang-migrate 自带的锁来协调：它是阻塞锁、默认只等 15 秒，副本按相同顺序遍历时会挤在同一个库上排队（多副本不加速），迁移超过 15 秒时等待方还会把一次假的「升级失败」写进能力信息。它仍然保留，兜住 `upgrade` / `enable` 与启动升级撞在同一个库上的情况。
   - 并发有上限而不是一个租户一个协程：几个空间可能共用用户提供的同一个 PG 实例，同时跑 DDL / 建索引会压垮它；每个在途升级还占一条主库连接（认领锁），设了 `DB_MAX_OPEN_CONNS` 时要给它留余量。
   - 失败不停用：停用会让这个空间整个不可用；继续按旧 schema 服务，只有依赖新表的功能报错，影响面更小，运维看 `upgrade_error` 处理后再触发 `upgrade`。
-- **代价**：升级失败期间该空间的新功能不可用，失败的库要等下次重启或管理员 `upgrade` 才重试；启动后有一段时间新旧版本并存（升级完成前），字段变更要按「先加后删」分两个版本做；跳过判断依赖记录的版本，库被从旧备份恢复时要手动 `upgrade`。
+  - 重试按失败类型区分，既不一直重试，也不只等下次重启：golang-migrate 在执行迁移前就把库标成 dirty，成功后才清掉，所以迁移 SQL 一旦报错（权限、数据冲突、缺插件）库就是 dirty，之后每次都会被直接拒绝，重试只会反复敲用户的库、刷日志；能靠重试恢复的只有迁移开始之前的故障（连不上、超时、库在维护），这类故障一般几分钟到几小时会自己好，退避重试最多一小时内就能恢复，不用等下次发版。
+  - 退避状态放在 `capabilities` JSON 里，不加列；多副本靠同一个认领锁和认领后重读 store，一个到期的库只有一个副本会去重试。
+- **代价**：升级失败期间该空间的新功能不可用；临时故障最晚约 1 小时（加上巡检间隔）后重试，dirty 库要人工修复后执行 `upgrade`；启动后有一段时间新旧版本并存（升级完成前），字段变更要按「先加后删」分两个版本做；跳过判断依赖记录的版本，库被从旧备份恢复时要手动 `upgrade`。
 
 #### D23 隔离空间可以绑定外部向量库；"服务端数据库"向量库跟着空间走
 
@@ -490,7 +498,7 @@
 12. 目标 3 的两处有意例外：① 文档进度列表与详情有 router 时不再开 `RepeatableRead` 只读事务，共享空间也走"先读文档、再批量查控制面"的同一条路径（控制面 `IN` 列表按 1000 个一批），并发写入时状态与总数可能短暂对不上；② D14 的解析限流同样作用于共享空间。
 13. 数据面 schema 等价性只覆盖列集合（D16），列类型漂移不会被测试拦下；独立库也缺少扩展升级迁移（只 `CREATE EXTENSION IF NOT EXISTS`）。
 14. D3 的账本清理目前只有知识库删除一个调用点（`knowledgebase.go` 的 `cleanupTasksForKnowledgeBase`），单文档硬删除不清理账本；知识库删除是"先清控制面账本、再删数据面行、返回前再兜底一次"，与单文档硬删除的顺序相反，中途失败会留下"账本已清、数据行还在"。
-15. 升级失败的独立库停在旧 schema，依赖新表的功能在该空间报"表不存在"，直到管理员处理后重新 `upgrade`（D22）。
+15. 升级失败的独立库停在旧 schema，依赖新表的功能在该空间报"表不存在"：临时故障靠退避重试自动恢复，dirty 库要管理员按 D22 修复后重新 `upgrade`。取数据时不检查库的 schema 版本，所以这段时间报的是原始的 SQL 错误，而不是「升级中」。
 16. 路由入口仍有 `ForTenant` / `ForRoutedTenant` / `ForKnowledgeBase` / 四个 `For*ID` 多个；收敛为"按租户 / 按 ID / 按 KB"三个，以及把 fencing 写法收成一个原语，是后续可做的简化，本期未做。
 
 ---
@@ -524,7 +532,7 @@ go test ./internal/dataplane/ ./internal/router/ -race -count=1
 | `internal/container/dataplane_retriever_test.go` | 3.7 / D15：关闭期间独立空间检索仍失败关闭 |
 | `internal/dataplane/pool_test.go` | D13：锁外拨号、退役宽限、关闭后拒绝、失效代数压过在途 catalog 读取与拨号 |
 | `internal/dataplane/provision_test.go` | 绑定：校验失败不落 store、schema 不达标或 dirty 不写 active、成功写 active、控制面已有知识面行被拒；D20：SSRF、控制面库、重复绑定同一个库都被拒且不迁移；D22：升级失败保留旧能力并记 `upgrade_error`，再次成功后清除；Retire；`dataPlaneSchemaVersion` 与迁移组一致 |
-| `internal/dataplane/upgrade_test.go` | D22：`UpgradeAll` 只迁落后 / 失败过的库，已是最新、已停用、被别的副本认领的不迁，认领都会释放，第二次运行不再认领；并发配置项；（opt-in，真实 PG）主库认领每个租户只有一个持有者、释放后可再认领，两个副本同时 `UpgradeAll` 时 40 个库每个只迁一次 |
+| `internal/dataplane/upgrade_test.go` | D22：`UpgradeAll` 只迁落后 / 失败过的库，已是最新、已停用、被别的副本认领的不迁，认领都会释放，第二次运行不再认领；临时失败按 1、2 分钟退避、未到期不重试、成功后清零；dirty 失败不再自动重试、管理端 `upgrade` 仍立即执行；读不到迁移状态按临时故障；巡检循环会接住启动后才落后的库并在取消后退出；并发和间隔配置项；（opt-in，真实 PG）把库标 dirty 后真实迁移被拒、归为需要人工处理；（opt-in，真实 PG）主库认领每个租户只有一个持有者、释放后可再认领，两个副本同时 `UpgradeAll` 时 40 个库每个只迁一次 |
 | `internal/application/service/document_progress_test.go` | D17：打不开的平面被跳过并在 `unavailable_tenants` 里列出 |
 | `internal/application/service/retriever/factory_dataplane_test.go` | 3.7 / D23：Postgres 向量库跟着隔离空间走，外部向量库保持不变 |
 | `internal/agent/tools/database_query_plane_test.go` | D24：共享空间可 JOIN，隔离空间拒绝混用两个平面的表 |

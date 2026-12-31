@@ -456,11 +456,15 @@ func TestManagerUpgrade(t *testing.T) {
 	_, err := m.Upgrade(ctx, 20000)
 	require.ErrorIs(t, err, ErrNotDedicated)
 
-	oldMigrate, oldProbe := runDataPlaneMigrations, probeDataPlaneCapabilities
+	oldMigrate, oldProbe, oldState := runDataPlaneMigrations, probeDataPlaneCapabilities, readDataPlaneSchemaState
 	t.Cleanup(func() {
 		runDataPlaneMigrations = oldMigrate
 		probeDataPlaneCapabilities = oldProbe
+		readDataPlaneSchemaState = oldState
 	})
+	readDataPlaneSchemaState = func(types.ConnectionConfig) (uint, bool, error) {
+		return dataPlaneSchemaVersion - 1, false, nil
+	}
 	runDataPlaneMigrations = func(string) error { return errors.New("migrate failed: secret detail") }
 	_, err = m.Upgrade(ctx, 10000)
 	require.ErrorContains(t, err, "migrate failed")
@@ -471,6 +475,8 @@ func TestManagerUpgrade(t *testing.T) {
 	require.Equal(t, old.SchemaVersion, store.Capabilities.SchemaVersion)
 	require.NotEmpty(t, store.Capabilities.UpgradeError)
 	require.NotContains(t, store.Capabilities.UpgradeError, "secret detail", "driver text stays in the logs")
+	require.Equal(t, 1, store.Capabilities.UpgradeAttempts)
+	require.NotNil(t, store.Capabilities.NextUpgradeAt, "a transient failure schedules a retry")
 
 	runDataPlaneMigrations = func(string) error { return nil }
 	probeDataPlaneCapabilities = func(context.Context, types.ConnectionConfig) (types.DataPlaneCapabilities, error) {
@@ -478,10 +484,14 @@ func TestManagerUpgrade(t *testing.T) {
 		caps.SchemaVersion = dataPlaneSchemaVersion
 		return caps, nil
 	}
-	m.UpgradeAll(ctx)
+	// The admin action does not wait for the retry backoff.
+	_, err = m.Upgrade(ctx, 10000)
+	require.NoError(t, err)
 	require.NoError(t, control.Where("tenant_id = ?", 10000).First(&store).Error)
 	require.Equal(t, dataPlaneSchemaVersion, store.Capabilities.SchemaVersion)
 	require.Empty(t, store.Capabilities.UpgradeError)
+	require.Zero(t, store.Capabilities.UpgradeAttempts, "success resets the backoff")
+	require.Nil(t, store.Capabilities.NextUpgradeAt)
 }
 
 func TestManagerBindRequiresCurrentSchema(t *testing.T) {

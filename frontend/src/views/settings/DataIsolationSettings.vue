@@ -250,7 +250,16 @@ const detailRows = computed(() => {
     })
   }
   if (caps?.upgrade_error) {
-    rows.push({ label: t('settings.dataIsolation.upgradeError'), value: t('settings.dataIsolation.upgradeErrorValue') })
+    let value = t('settings.dataIsolation.upgradeErrorValue')
+    if (caps.schema_dirty) {
+      value = t('settings.dataIsolation.upgradeStuckValue', { version: caps.schema_version ?? '' })
+    } else if (caps.next_upgrade_at) {
+      const next = new Date(caps.next_upgrade_at)
+      if (!Number.isNaN(next.getTime())) {
+        value = t('settings.dataIsolation.upgradeRetryValue', { time: next.toLocaleString() })
+      }
+    }
+    rows.push({ label: t('settings.dataIsolation.upgradeError'), value })
   }
   if (typeof caps?.schema_version === 'number') {
     rows.push({

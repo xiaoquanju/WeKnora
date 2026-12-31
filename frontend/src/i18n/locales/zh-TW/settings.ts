@@ -1391,6 +1391,8 @@ export default {
       schemaVersion: 'Schema 版本',
       upgradeError: '資料庫升級',
       upgradeErrorValue: '升級失敗，請聯絡管理員查看服務端日誌',
+      upgradeStuckValue: '升級在第 {version} 個遷移中途失敗，需要管理員修復資料庫後再執行升級',
+      upgradeRetryValue: '升級失敗，系統會在 {time} 自動重試',
       lastCheckedAt: '最近探測時間',
       noTenant: '無法取得目前空間資訊。',
       loadFailed: '載入資料隔離設定失敗',

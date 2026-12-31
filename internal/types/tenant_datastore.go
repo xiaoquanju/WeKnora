@@ -39,6 +39,13 @@ type DataPlaneCapabilities struct {
 	// UpgradeError is set when the last schema upgrade failed. It is a fixed
 	// message; the underlying error only goes to the server log.
 	UpgradeError string `json:"upgrade_error,omitempty"`
+	// UpgradeAttempts counts consecutive failed upgrades since the last
+	// success; it drives the retry backoff.
+	UpgradeAttempts int `json:"upgrade_attempts,omitempty"`
+	// NextUpgradeAt is when the background sweep retries a failed upgrade.
+	// Nil after a failure means no automatic retry: the plane stopped partway
+	// through a migration (SchemaDirty) and needs an operator.
+	NextUpgradeAt *time.Time `json:"next_upgrade_at,omitempty"`
 }
 
 // Value implements driver.Valuer.

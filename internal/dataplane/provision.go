@@ -417,8 +417,9 @@ func (m *Manager) Enable(ctx context.Context, tenantID uint64) error {
 //
 // A failed upgrade does not change the store status: the plane keeps serving
 // what its current schema supports, and the failure is recorded in the
-// capabilities (upgrade_error) for the admin view. The raw error, which may
-// carry host names, only goes to the log.
+// capabilities (upgrade_error) for the admin view, together with when the
+// background sweep retries it (see failedUpgradeCapabilities). The raw error,
+// which may carry host names, only goes to the log.
 func (m *Manager) Upgrade(ctx context.Context, tenantID uint64) (*StatusView, error) {
 	if err := m.requireDedicatedTenant(ctx, tenantID); err != nil {
 		return nil, err
@@ -431,10 +432,11 @@ func (m *Manager) Upgrade(ctx context.Context, tenantID uint64) (*StatusView, er
 	caps, upgradeErr := m.migrateAndProbe(opCtx, store.ConnectionConfig)
 	if upgradeErr != nil {
 		logger.Errorf(opCtx, "dataplane: upgrade data plane of tenant %d: %v", tenantID, upgradeErr)
-		caps = store.Capabilities
-		caps.UpgradeError = "schema upgrade failed; see server logs"
 	}
 	now := time.Now().UTC()
+	if upgradeErr != nil {
+		caps = failedUpgradeCapabilities(opCtx, store, now)
+	}
 	if err := m.control.WithContext(opCtx).Model(&types.TenantDataStore{}).
 		Where("tenant_id = ?", tenantID).
 		Updates(map[string]interface{}{

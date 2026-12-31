@@ -1391,6 +1391,8 @@ export default {
       schemaVersion: '스키마 버전',
       upgradeError: '스키마 업그레이드',
       upgradeErrorValue: '업그레이드에 실패했습니다. 관리자에게 서버 로그 확인을 요청하세요',
+      upgradeStuckValue: '마이그레이션 {version} 도중 업그레이드가 중단되었습니다. 관리자가 데이터베이스를 복구한 뒤 다시 업그레이드해야 합니다',
+      upgradeRetryValue: '업그레이드에 실패했습니다. {time}에 자동으로 다시 시도합니다',
       lastCheckedAt: '최근 확인 시간',
       noTenant: '현재 워크스페이스를 확인할 수 없습니다.',
       loadFailed: '데이터 격리 설정을 불러오지 못했습니다',

@@ -628,6 +628,8 @@ export default {
       schemaVersion: 'スキーマバージョン',
       upgradeError: 'スキーマ更新',
       upgradeErrorValue: '更新に失敗しました。管理者にサーバーログを確認してもらってください',
+      upgradeStuckValue: '移行 {version} の途中で更新が止まりました。管理者がデータベースを修復してから再度更新してください',
+      upgradeRetryValue: '更新に失敗しました。{time} に自動で再試行します',
       lastCheckedAt: '最終確認日時',
       noTenant: '現在のワークスペースを特定できません。',
       loadFailed: 'データ分離設定の読み込みに失敗しました',

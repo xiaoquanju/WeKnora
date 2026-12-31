@@ -153,7 +153,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// tenant owns, so the sweep needs the router.
 	must(container.Invoke(resetStartupPendingTasks))
 	// Bring every bound dedicated plane up to this release's schema, in the
-	// background so one slow tenant database cannot delay startup.
+	// background so one slow tenant database cannot delay startup, and keep
+	// retrying failed upgrades.
 	must(container.Invoke(startDataPlaneUpgrades))
 	must(container.Invoke(registerRedisCleanup))
 	must(container.Invoke(registerLangfuseCleanup))
@@ -1971,13 +1972,27 @@ func initDataPlaneManager(db *gorm.DB, r dataplane.Router) *dataplane.Manager {
 	return dataplane.NewManager(db, r)
 }
 
-// startDataPlaneUpgrades applies pending data plane migrations to every
-// active dedicated plane after startup.
-func startDataPlaneUpgrades(m *dataplane.Manager) {
+// startDataPlaneUpgrades brings every active dedicated plane to this
+// release's schema right after startup, then keeps sweeping every
+// DATA_PLANE_UPGRADE_INTERVAL_MIN to retry planes whose upgrade failed.
+func startDataPlaneUpgrades(m *dataplane.Manager, cleaner interfaces.ResourceCleaner) {
 	if m == nil || os.Getenv("DB_DRIVER") == "sqlite" {
 		return
 	}
-	go m.UpgradeAll(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.RunUpgrades(ctx, dataplane.UpgradeInterval())
+	}()
+	cleaner.RegisterWithName("DataPlaneUpgrades", func() error {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(cleanupStepTimeout):
+		}
+		return nil
+	})
 }
 
 func initKnowledgeRepository(db *gorm.DB, router dataplane.Router) interfaces.KnowledgeRepository {
