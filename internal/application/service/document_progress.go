@@ -21,10 +21,12 @@ import (
 
 // DocumentProgressService joins existing durable state for the system task console.
 //
-// Documents live on the knowledge plane while knowledge bases, workspaces,
-// spans, queue rows and the dead-letter archive live on the control plane, so
-// no statement here may reference both sides. Each plane is read on its own and
-// the two results are combined in memory.
+// Knowledge bases, workspaces, spans, queue rows and the dead-letter archive
+// live on the control plane, next to every shared workspace's documents, so
+// those documents are filtered and paged by one SQL statement
+// (document_progress_sql.go). A dedicated workspace's documents live in its
+// own database, which no statement can join, so they are read on their own,
+// judged in memory and merged with the control-plane page.
 type DocumentProgressService struct {
 	// db is the control-plane handle: knowledge bases, tenants, spans, pending
 	// ops and dead letters.
@@ -542,13 +544,33 @@ func (s *DocumentProgressService) List(
 	return result, err
 }
 
-// documents reads the candidate documents of every knowledge plane. Only the
-// predicates that need no control-plane row are pushed down.
-//
-// unavailable lists dedicated workspaces whose plane could not be opened.
+// documents reads the candidate documents of every plane that may hold id
+// (every plane when id is empty). StartWiki uses it; the list pages the
+// control plane in SQL instead.
 func (s *DocumentProgressService) documents(
 	ctx context.Context, f DocumentProgressFilter, id string,
+) ([]progressDocumentRow, []uint64, error) {
+	planes, err := s.planesFor(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.planeDocuments(ctx, f, id, planes)
+}
+
+// planeDocuments reads the candidate documents of the given planes. Only the
+// predicates that need no control-plane row are pushed down; the status is
+// judged afterwards by statusMatches.
+//
+// unavailable lists dedicated workspaces whose plane could not be opened or
+// queried. One broken workspace database must not take the console down for
+// everyone, so it is reported instead of failing the page. A control-plane
+// failure is returned.
+func (s *DocumentProgressService) planeDocuments(
+	ctx context.Context, f DocumentProgressFilter, id string, planes []apprepo.DataPlane,
 ) (rows []progressDocumentRow, unavailable []uint64, err error) {
+	if len(planes) == 0 {
+		return nil, nil, nil
+	}
 	search := strings.ToLower(strings.TrimSpace(f.Search))
 	var pattern string
 	var matchedKBs []string
@@ -561,10 +583,6 @@ func (s *DocumentProgressService) documents(
 			Pluck("id", &matchedKBs).Error; err != nil {
 			return nil, nil, err
 		}
-	}
-	planes, err := s.planesFor(ctx, id)
-	if err != nil {
-		return nil, nil, err
 	}
 	for _, plane := range planes {
 		if !plane.Usable() {
@@ -614,7 +632,13 @@ func (s *DocumentProgressService) documents(
 		}
 		var planeRows []progressDocumentRow
 		if err := q.Find(&planeRows).Error; err != nil {
-			return nil, nil, err
+			if !plane.Dedicated() {
+				return nil, nil, err
+			}
+			logger.Warnf(ctx, "[DocumentProgress] knowledge plane of tenant %d failed to answer: %v",
+				plane.TenantID, err)
+			unavailable = append(unavailable, plane.TenantID)
+			continue
 		}
 		rows = append(rows, planeRows...)
 	}
@@ -628,6 +652,16 @@ func (s *DocumentProgressService) planesFor(ctx context.Context, id string) ([]a
 		return apprepo.DataPlanes(ctx, s.router, s.db)
 	}
 	db, tenantID, err := s.router.ForKnowledgeID(ctx, id)
+	if err == nil && tenantID != 0 {
+		var dedicated bool
+		if _, dedicated, err = s.router.Dedicated(ctx, tenantID); err == nil && !dedicated {
+			tenantID = 0
+		}
+	}
+	if err == nil && tenantID == 0 {
+		// A shared workspace's document is read by the control-plane SQL.
+		return []apprepo.DataPlane{{DB: s.db}}, nil
+	}
 	return []apprepo.DataPlane{{DB: db, TenantID: tenantID, Err: err}}, nil
 }
 
@@ -800,43 +834,89 @@ func (s *DocumentProgressService) list(
 	ctx context.Context, f DocumentProgressFilter, id string,
 ) (*DocumentProgressResponse, error) {
 	result := &DocumentProgressResponse{Documents: []DocumentProgress{}, Page: f.Page, PageSize: f.PageSize}
-	docs, unavailable, err := s.documents(ctx, f, id)
+	offset := (f.Page - 1) * f.PageSize
+	if offset < 0 {
+		return result, nil
+	}
+	planes, err := s.planesFor(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	readControl := false
+	var dedicated []apprepo.DataPlane
+	for _, plane := range planes {
+		if plane.Dedicated() {
+			dedicated = append(dedicated, plane)
+		} else {
+			readControl = true
+		}
+	}
+
+	// Dedicated planes: read their candidates and judge the status in Go.
+	dedicatedDocs, unavailable, err := s.planeDocuments(ctx, f, id, dedicated)
 	if err != nil {
 		return nil, err
 	}
 	result.UnavailableTenants = unavailable
-	states, err := s.loadStates(ctx, docs)
+	states, err := s.loadStates(ctx, dedicatedDocs)
 	if err != nil {
 		return nil, err
 	}
-	matched := make([]progressDocumentRow, 0, len(docs))
-	for _, doc := range docs {
-		state, ok := states[doc.ID]
-		if !ok || !state.statusMatches(doc, f.Status) {
-			continue
+	matched := make([]progressDocumentRow, 0, len(dedicatedDocs))
+	for _, doc := range dedicatedDocs {
+		if state, ok := states[doc.ID]; ok && state.statusMatches(doc, f.Status) {
+			matched = append(matched, doc)
 		}
-		matched = append(matched, doc)
 	}
-	result.Total = int64(len(matched))
-	// The status filter and both totals depend on control-plane rows, so
-	// ordering and pagination happen after the two sides are combined.
-	sort.SliceStable(matched, func(i, j int) bool {
-		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
-			return matched[i].CreatedAt.After(matched[j].CreatedAt)
+
+	// Control plane: filter, count and page in SQL. Alone it reads exactly the
+	// page; next to dedicated planes it reads the first offset+size rows, the
+	// most any page of the merged order can draw from it.
+	var controlDocs []progressDocumentRow
+	var controlTotal int64
+	if readControl {
+		controlOffset, controlLimit := offset, f.PageSize
+		if len(dedicated) > 0 {
+			controlOffset, controlLimit = 0, offset+f.PageSize
 		}
-		return matched[i].ID > matched[j].ID
-	})
-	offset := (f.Page - 1) * f.PageSize
-	if offset < 0 || offset >= len(matched) {
-		return result, nil
+		if controlDocs, controlTotal, err = s.controlDocuments(ctx, f, id, controlOffset, controlLimit); err != nil {
+			return nil, err
+		}
 	}
-	end := offset + f.PageSize
-	if end > len(matched) {
-		end = len(matched)
+	result.Total = controlTotal + int64(len(matched))
+
+	if len(controlDocs) > 0 {
+		controlStates, err := s.loadStates(ctx, controlDocs)
+		if err != nil {
+			return nil, err
+		}
+		for docID, state := range controlStates {
+			states[docID] = state
+		}
+	}
+
+	page := controlDocs
+	if len(dedicated) > 0 {
+		merged := make([]progressDocumentRow, 0, len(controlDocs)+len(matched))
+		merged = append(append(merged, controlDocs...), matched...)
+		sort.SliceStable(merged, func(i, j int) bool {
+			if !merged[i].CreatedAt.Equal(merged[j].CreatedAt) {
+				return merged[i].CreatedAt.After(merged[j].CreatedAt)
+			}
+			return merged[i].ID > merged[j].ID
+		})
+		if offset >= len(merged) {
+			return result, nil
+		}
+		page = merged[offset:min(offset+f.PageSize, len(merged))]
 	}
 	stale := time.Now().UTC().Add(-wikiClaimLifetime())
-	for _, doc := range matched[offset:end] {
-		state := states[doc.ID]
+	for _, doc := range page {
+		state, ok := states[doc.ID]
+		if !ok {
+			// Its knowledge base or workspace went away between the two reads.
+			continue
+		}
 		d := DocumentProgress{
 			ID:                doc.ID,
 			TenantID:          doc.TenantID,
