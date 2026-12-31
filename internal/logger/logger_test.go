@@ -283,6 +283,20 @@ func TestCloneContextPreservesPrincipal(t *testing.T) {
 	}
 }
 
+// Work detached from a request (async QA, ingestion) must stay behind the
+// routable-ID reachability guard the request carried.
+func TestCloneContextPreservesDataPlaneIDGuard(t *testing.T) {
+	t.Parallel()
+
+	cloned := CloneContext(types.WithDataPlaneIDGuard(context.Background()))
+	if !types.DataPlaneIDGuardEnabled(cloned) {
+		t.Fatal("DataPlaneIDGuardEnabled(cloned) = false, want true")
+	}
+	if types.DataPlaneIDGuardEnabled(CloneContext(context.Background())) {
+		t.Fatal("an unguarded context must not gain the guard")
+	}
+}
+
 func TestCloneContextPreservesTenantAPIKeyScope(t *testing.T) {
 	t.Parallel()
 

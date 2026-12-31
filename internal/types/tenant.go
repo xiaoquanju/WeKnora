@@ -82,6 +82,31 @@ func GetDefaultRetrieverEngines() []RetrieverEngineParams {
 	return result
 }
 
+// KnowledgeDataPlaneMode selects where a tenant's knowledge-plane tables live.
+// It is a first-class tenant capability decided at provisioning time.
+type KnowledgeDataPlaneMode string
+
+const (
+	// KnowledgeDataPlaneShared keeps knowledge data in the control-plane database.
+	KnowledgeDataPlaneShared KnowledgeDataPlaneMode = "shared"
+	// KnowledgeDataPlaneDedicated keeps knowledge data in the tenant's own PostgreSQL.
+	KnowledgeDataPlaneDedicated KnowledgeDataPlaneMode = "dedicated"
+)
+
+// IsValid reports whether m is one of the supported data plane modes.
+func (m KnowledgeDataPlaneMode) IsValid() bool {
+	return m == KnowledgeDataPlaneShared || m == KnowledgeDataPlaneDedicated
+}
+
+// Normalize returns shared for empty or unknown modes so legacy rows never
+// accidentally behave like dedicated ones.
+func (m KnowledgeDataPlaneMode) Normalize() KnowledgeDataPlaneMode {
+	if !m.IsValid() {
+		return KnowledgeDataPlaneShared
+	}
+	return m
+}
+
 // Tenant represents the tenant
 type Tenant struct {
 	// ID
@@ -94,6 +119,8 @@ type Tenant struct {
 	Status string `yaml:"status"              json:"status"              gorm:"default:'active'"`
 	// Retriever engines
 	RetrieverEngines RetrieverEngines `yaml:"retriever_engines"   json:"retriever_engines"   gorm:"type:json"`
+	// KnowledgeDataPlaneMode is where this workspace stores knowledge data.
+	KnowledgeDataPlaneMode KnowledgeDataPlaneMode `yaml:"knowledge_data_plane_mode" json:"knowledge_data_plane_mode" gorm:"column:knowledge_data_plane_mode;type:varchar(16);default:'shared'"`
 	// Business
 	Business string `yaml:"business"            json:"business"`
 	// Storage quota (Bytes), default is 10GB, including vector, original file, text, index, etc.
@@ -150,6 +177,7 @@ func (t *Tenant) BeforeCreate(tx *gorm.DB) error {
 	if t.RetrieverEngines.Engines == nil {
 		t.RetrieverEngines.Engines = []RetrieverEngineParams{}
 	}
+	t.KnowledgeDataPlaneMode = t.KnowledgeDataPlaneMode.Normalize()
 	return nil
 }
 

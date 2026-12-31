@@ -27,7 +27,8 @@ func (r *chunkRepository) ListImageAssets(
 	}
 	offset := max(q.Offset, 0)
 
-	d := imageAssetDialect{postgres: dialect.IsPostgres(r.db)}
+	db := r.dbFor(ctx, tenantID)
+	d := imageAssetDialect{postgres: dialect.IsPostgres(db)}
 	where, args, filtered := d.where(tenantID, kbID, q)
 	// Unfiltered, the total is the number of distinct images, which the
 	// copies index answers without probing every row.
@@ -57,7 +58,7 @@ func (r *chunkRepository) ListImageAssets(
 	var rows []types.ImageAssetRow
 	pageArgs := make([]any, 0, len(countArgs)+len(args)+2)
 	pageArgs = append(append(append(pageArgs, countArgs...), args...), limit, offset)
-	if err := r.db.WithContext(ctx).Raw(query, pageArgs...).Scan(&rows).Error; err != nil {
+	if err := db.Raw(query, pageArgs...).Scan(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	if len(rows) > 0 {
@@ -68,7 +69,7 @@ func (r *chunkRepository) ListImageAssets(
 	}
 	// A page past the end carries no row to read the total from.
 	var total int64
-	err := r.db.WithContext(ctx).Raw(count, countArgs...).Scan(&total).Error
+	err := db.Raw(count, countArgs...).Scan(&total).Error
 	return rows, total, err
 }
 

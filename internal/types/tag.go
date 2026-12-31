@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/database/dialect"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"gorm.io/gorm"
 )
 
@@ -36,6 +37,9 @@ type KnowledgeTag struct {
 // On PostgreSQL the DB sequence handles this, so we skip to avoid
 // duplicate key races under concurrent inserts.
 func (t *KnowledgeTag) BeforeCreate(tx *gorm.DB) error {
+	if t.ID == "" {
+		t.ID = dataplaneid.NewTagID(t.TenantID)
+	}
 	if !dialect.IsSQLite(tx) {
 		return nil
 	}

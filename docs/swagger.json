@@ -26493,6 +26493,13 @@
                 },
                 "total": {
                     "type": "integer"
+                },
+                "unavailable_tenants": {
+                    "description": "UnavailableTenants lists dedicated workspaces whose database could not\nbe reached. Their documents are missing from this page; the console says\nso instead of failing for every other workspace.",
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
                 }
             }
         },
@@ -27505,6 +27512,9 @@
                 "id": {
                     "type": "integer",
                     "x-agent": "workspace_id"
+                },
+                "knowledge_data_plane_mode": {
+                    "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode"
                 },
                 "memory_config": {
                     "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.MemoryConfig"
@@ -30212,6 +30222,10 @@
                     "type": "integer"
                 },
                 "scheme": {
+                    "type": "string"
+                },
+                "ssl_mode": {
+                    "description": "SSLMode is the libpq sslmode for a dedicated knowledge data plane PG.\nIgnored by vector stores; empty means \"require\".",
                     "type": "string"
                 },
                 "use_default_connection": {
@@ -33461,6 +33475,17 @@
                 }
             }
         },
+        "github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode": {
+            "type": "string",
+            "enum": [
+                "shared",
+                "dedicated"
+            ],
+            "x-enum-varnames": [
+                "KnowledgeDataPlaneShared",
+                "KnowledgeDataPlaneDedicated"
+            ]
+        },
         "github_com_Tencent_WeKnora_internal_types.KnowledgeFolderNode": {
             "type": "object",
             "properties": {
@@ -34243,6 +34268,14 @@
         "github_com_Tencent_WeKnora_internal_types.Membership": {
             "type": "object",
             "properties": {
+                "knowledge_data_plane_mode": {
+                    "description": "KnowledgeDataPlaneMode lets the UI show workspace-specific settings\n(data isolation) for whichever workspace is active, not only the home one.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode"
+                        }
+                    ]
+                },
                 "role": {
                     "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.TenantRole"
                 },
@@ -36219,6 +36252,14 @@
                 "email": {
                     "type": "string"
                 },
+                "knowledge_data_plane_mode": {
+                    "description": "KnowledgeDataPlaneMode lets a self-service registrant choose whether the\nworkspace created for their account stores knowledge data in the shared\ncontrol-plane database (\"shared\", default) or in a dedicated PostgreSQL\ninstance configured later (\"dedicated\"). Ignored when registration does\nnot create a personal workspace.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode"
+                        }
+                    ]
+                },
                 "password": {
                     "type": "string",
                     "minLength": 6
@@ -38191,6 +38232,14 @@
                 "id": {
                     "description": "ID",
                     "type": "integer"
+                },
+                "knowledge_data_plane_mode": {
+                    "description": "KnowledgeDataPlaneMode is where this workspace stores knowledge data.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode"
+                        }
+                    ]
                 },
                 "memory_config": {
                     "description": "Memory config: workspace switch for cross-session long-term memory",
@@ -45252,6 +45301,14 @@
                 "description": {
                     "type": "string",
                     "maxLength": 512
+                },
+                "knowledge_data_plane_mode": {
+                    "description": "KnowledgeDataPlaneMode is optional; empty means shared. Every\nworkspace states its own mode, nothing is inherited. A dedicated workspace starts\nunconfigured; its PostgreSQL connection is supplied later through\nthe data-plane settings endpoint.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode"
+                        }
+                    ]
                 },
                 "name": {
                     "type": "string",

@@ -214,6 +214,16 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
+	// Validate the requested knowledge data plane mode. Empty keeps the
+	// historical shared default; anything other than shared/dedicated is a
+	// client error rather than silently coerced.
+	if req.KnowledgeDataPlaneMode != "" && !req.KnowledgeDataPlaneMode.IsValid() {
+		logger.Error(ctx, "Invalid knowledge data plane mode in registration request")
+		c.Error(errors.NewValidationError("invalid knowledge_data_plane_mode"))
+		return
+	}
+	req.KnowledgeDataPlaneMode = req.KnowledgeDataPlaneMode.Normalize()
+
 	// Validate password against the runtime policy (DB system_settings
 	// first). Register itself does not enforce this because OIDC
 	// auto-provision uses an untyped random secret the user never types.

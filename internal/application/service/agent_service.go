@@ -241,6 +241,10 @@ type agentService struct {
 	// mcpRevalidator re-lists saved MCP tool directories that may be out of
 	// date. It is shared by every agent engine so its cooldown spans turns.
 	mcpRevalidator *tools.MCPDirectoryRevalidator
+
+	// router resolves the knowledge plane that owns a tenant's documents, so
+	// model-written SQL reads the database that actually holds the rows.
+	router interfaces.DataPlaneRouter
 }
 
 // shellJobSource is the part of *ShellJobService the agent asks about
@@ -262,6 +266,7 @@ func NewAgentService(
 	mcpManager *mcp.MCPManager,
 	eventBus *event.EventBus,
 	db *gorm.DB,
+	router interfaces.DataPlaneRouter,
 	webSearchService interfaces.WebSearchService,
 	duckdb *sql.DB,
 	wikiPageService interfaces.WikiPageService,
@@ -301,6 +306,7 @@ func NewAgentService(
 		mcpManager:           mcpManager,
 		eventBus:             eventBus,
 		db:                   db,
+		router:               router,
 		webSearchService:     webSearchService,
 		duckdb:               duckdb,
 		wikiPageService:      wikiPageService,
@@ -1558,7 +1564,7 @@ func (s *agentService) registerTools(
 			// this tool needs no owner argument and none can be supplied.
 			toolToRegister = tools.NewSearchMemoryTool(s.memoryService)
 		case tools.ToolDatabaseQuery:
-			toolToRegister = tools.NewDatabaseQueryTool(s.db, config.SearchTargets)
+			toolToRegister = tools.NewDatabaseQueryToolWithRouter(s.db, config.SearchTargets, s.router)
 		case tools.ToolWebSearch:
 			toolToRegister = tools.NewWebSearchTool(webClient, config.WebSearchMaxResults)
 			logger.Infof(ctx, "Registered web_search tool for session: %s, maxResults: %d, providerID: %s", sessionID, config.WebSearchMaxResults, config.WebSearchProviderID)

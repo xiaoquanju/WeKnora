@@ -96,7 +96,8 @@ func (r *wikiPageRepository) ListPageContributions(
 		Content     string
 	}
 	var scanned []contributionRow
-	err := r.db.WithContext(ctx).Table("wiki_page_contributions AS c").
+	// Contributions, pages and knowledges all live on the page's knowledge plane.
+	err := r.dbForTenant(ctx, page.TenantID, page.KnowledgeBaseID).Table("wiki_page_contributions AS c").
 		Select("c.knowledge_id, COALESCE(NULLIF(k.title, ''), k.file_name, '') AS title, c.content").
 		Joins("JOIN wiki_pages p ON p.id=c.page_id").
 		Joins("JOIN knowledges k ON k.id=c.knowledge_id AND k.tenant_id=p.tenant_id "+

@@ -29,6 +29,8 @@ export interface DocumentProgressPage {
   total: number
   page: number
   page_size: number
+  /** Dedicated workspaces whose database could not be reached for this page. */
+  unavailable_tenants?: number[]
 }
 export interface DocumentProgressDetail {
   document: DocumentProgress

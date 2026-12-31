@@ -10,6 +10,7 @@ export default {
     count: '자료 수 (1–100)',
     batchLimit: '최대 수량',
     totalCount: '총 {count}개 자료',
+    unavailableTenants: '다음 워크스페이스 데이터베이스에 연결할 수 없어 자료가 표시되지 않습니다: {ids}',
     batchStart: 'Wiki 일괄 시작',
     confirmBatchScoped: '검색어 “{search}” 범위에서 가장 오래 기다린 자료부터 최대 {count}개의 Wiki 처리를 예약할까요?',
     confirmBatchAll: '전체 워크스페이스에서 가장 오래 기다린 자료부터 최대 {count}개의 Wiki 처리를 예약할까요?',

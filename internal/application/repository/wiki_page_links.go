@@ -12,8 +12,8 @@ import (
 )
 
 // wikiLinkArraySQL 将旧数据中的 SQL NULL、JSON null 视为空数组；column 只能由本文件传入固定列名。
-func (r *wikiPageRepository) wikiLinkArraySQL(column string) string {
-	if dialect.IsSQLite(r.db) {
+func (r *wikiPageRepository) wikiLinkArraySQL(db *gorm.DB, column string) string {
+	if dialect.IsSQLite(db) {
 		return fmt.Sprintf("CASE WHEN %s IS NULL OR json_type(%s) = 'null' THEN '[]' ELSE %s END",
 			column, column, column)
 	}
@@ -21,8 +21,8 @@ func (r *wikiPageRepository) wikiLinkArraySQL(column string) string {
 }
 
 // wikiInLinkTarget 限定反链所属页面，缺失或已删除的目标维持原有的跳过语义。
-func (r *wikiPageRepository) wikiInLinkTarget(ctx context.Context, tenantID uint64, kbID, targetSlug string) *gorm.DB {
-	return r.db.WithContext(ctx).Table("wiki_pages").
+func (r *wikiPageRepository) wikiInLinkTarget(db *gorm.DB, tenantID uint64, kbID, targetSlug string) *gorm.DB {
+	return db.Table("wiki_pages").
 		Where("tenant_id = ? AND knowledge_base_id = ? AND slug = ? AND deleted_at IS NULL", tenantID, kbID, targetSlug)
 }
 
@@ -30,10 +30,11 @@ func (r *wikiPageRepository) wikiInLinkTarget(ctx context.Context, tenantID uint
 func (r *wikiPageRepository) AddInLink(
 	ctx context.Context, tenantID uint64, kbID, targetSlug, sourceSlug string,
 ) error {
-	links := r.wikiLinkArraySQL("in_links")
-	query := r.wikiInLinkTarget(ctx, tenantID, kbID, targetSlug)
+	db := r.dbForTenant(ctx, tenantID, kbID)
+	links := r.wikiLinkArraySQL(db, "in_links")
+	query := r.wikiInLinkTarget(db, tenantID, kbID, targetSlug)
 	var value any
-	if dialect.IsSQLite(r.db) {
+	if dialect.IsSQLite(db) {
 		query = query.Where("NOT EXISTS (SELECT 1 FROM json_each("+links+") WHERE value = ?)", sourceSlug)
 		// StringArray.Scan 的 SQLite 存储约定是 []byte，JSON 函数结果须保持 BLOB 编码。
 		value = gorm.Expr("CAST(json_insert("+links+", '$[#]', ?) AS BLOB)", sourceSlug)
@@ -48,10 +49,11 @@ func (r *wikiPageRepository) AddInLink(
 func (r *wikiPageRepository) RemoveInLink(
 	ctx context.Context, tenantID uint64, kbID, targetSlug, sourceSlug string,
 ) error {
-	links := r.wikiLinkArraySQL("in_links")
-	query := r.wikiInLinkTarget(ctx, tenantID, kbID, targetSlug)
+	db := r.dbForTenant(ctx, tenantID, kbID)
+	links := r.wikiLinkArraySQL(db, "in_links")
+	query := r.wikiInLinkTarget(db, tenantID, kbID, targetSlug)
 	var value any
-	if dialect.IsSQLite(r.db) {
+	if dialect.IsSQLite(db) {
 		query = query.Where("EXISTS (SELECT 1 FROM json_each("+links+") WHERE value = ?)", sourceSlug)
 		value = gorm.Expr("CAST((SELECT json_group_array(value) FROM (SELECT value FROM json_each("+
 			links+") WHERE value <> ? ORDER BY CAST(key AS INTEGER))) AS BLOB)", sourceSlug)
@@ -68,7 +70,8 @@ func (r *wikiPageRepository) UpdateLinks(ctx context.Context, previous, page *ty
 		previous.KnowledgeBaseID != page.KnowledgeBaseID || previous.Slug != page.Slug {
 		return fmt.Errorf("%w: wiki link update changed page identity", ErrWikiPageConflict)
 	}
-	query := r.wikiInLinkTarget(ctx, previous.TenantID, previous.KnowledgeBaseID, previous.Slug).
+	db := r.dbForTenant(ctx, previous.TenantID, previous.KnowledgeBaseID)
+	query := r.wikiInLinkTarget(db, previous.TenantID, previous.KnowledgeBaseID, previous.Slug).
 		Where("id = ? AND content = ? AND version = ?", previous.ID, previous.Content, previous.Version)
 	for _, snapshot := range []struct {
 		column string
@@ -85,8 +88,8 @@ func (r *wikiPageRepository) UpdateLinks(ctx context.Context, previous, page *ty
 		if err != nil {
 			return fmt.Errorf("encode wiki link snapshot: %w", err)
 		}
-		column := r.wikiLinkArraySQL(snapshot.column)
-		if dialect.IsSQLite(r.db) {
+		column := r.wikiLinkArraySQL(db, snapshot.column)
+		if dialect.IsSQLite(db) {
 			query = query.Where("json("+column+") = json(?)", string(encoded))
 		} else {
 			query = query.Where(column+" = CAST(? AS jsonb)", string(encoded))

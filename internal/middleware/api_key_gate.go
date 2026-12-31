@@ -34,6 +34,14 @@ type APIKeyRoutePolicy struct {
 	// never widens which knowledge bases a key may touch; KB scoping is
 	// enforced downstream by KBAccess guards and handler scope checks.
 	Capabilities []types.APIKeyCapability
+
+	// PlatformCapabilities are capabilities a PLATFORM key must carry in
+	// addition to the any-of grant above. A platform key reaches every
+	// workspace, so a route that is safe for a workspace-bound key may still
+	// require an explicit platform-wide capability here. This is an AND, never
+	// a substitute for Capabilities: a platform key without one of the
+	// any-of grants is still denied.
+	PlatformCapabilities []types.APIKeyCapability
 }
 
 // WithCapability returns a copy of the policy that additionally admits keys
@@ -50,6 +58,20 @@ func (p APIKeyRoutePolicy) WithCapability(c types.APIKeyCapability) APIKeyRouteP
 	next := make([]types.APIKeyCapability, len(p.Capabilities), len(p.Capabilities)+1)
 	copy(next, p.Capabilities)
 	p.Capabilities = append(next, c)
+	return p
+}
+
+// WithPlatformCapability returns a copy of the policy that additionally
+// requires capability c from every platform key (all-of semantics).
+func (p APIKeyRoutePolicy) WithPlatformCapability(c types.APIKeyCapability) APIKeyRoutePolicy {
+	for _, existing := range p.PlatformCapabilities {
+		if existing == c {
+			return p
+		}
+	}
+	next := make([]types.APIKeyCapability, len(p.PlatformCapabilities), len(p.PlatformCapabilities)+1)
+	copy(next, p.PlatformCapabilities)
+	p.PlatformCapabilities = append(next, c)
 	return p
 }
 
@@ -137,6 +159,16 @@ func (a *APIKeyRouteAuthorizer) authorize(scope types.TenantAPIKeyScope, method,
 	}
 	if policy.PlatformOnly && len(policy.Capabilities) == 0 {
 		return errTenantAPIKeyScopeForbidden
+	}
+	if scope.IsPlatform() {
+		// Checked before the full-access short circuit: a platform key crosses
+		// workspaces, so the route's platform-wide requirement must hold even
+		// for a full-access key.
+		for _, required := range policy.PlatformCapabilities {
+			if required == "" || !scope.HasCapability(required) {
+				return errTenantAPIKeyScopeForbidden
+			}
+		}
 	}
 	if scope.FullAccess {
 		return nil

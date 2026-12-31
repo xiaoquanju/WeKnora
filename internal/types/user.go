@@ -218,6 +218,12 @@ type RegisterRequest struct {
 	Username string `json:"username" binding:"required,min=2,max=50"`
 	Email    string `json:"email"    binding:"required,email"`
 	Password string `json:"password" binding:"required,min=6"`
+	// KnowledgeDataPlaneMode lets a self-service registrant choose whether the
+	// workspace created for their account stores knowledge data in the shared
+	// control-plane database ("shared", default) or in a dedicated PostgreSQL
+	// instance configured later ("dedicated"). Ignored when registration does
+	// not create a personal workspace.
+	KnowledgeDataPlaneMode KnowledgeDataPlaneMode `json:"knowledge_data_plane_mode,omitempty"`
 
 	// TenantProvisioning is server-controlled registration context. It is
 	// deliberately excluded from JSON so a public caller cannot choose its

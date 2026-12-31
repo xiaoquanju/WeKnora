@@ -237,6 +237,14 @@ definitions:
         type: integer
       total:
         type: integer
+      unavailable_tenants:
+        description: |-
+          UnavailableTenants lists dedicated workspaces whose database could not
+          be reached. Their documents are missing from this page; the console says
+          so instead of failing for every other workspace.
+        items:
+          type: integer
+        type: array
     type: object
   github_com_Tencent_WeKnora_internal_application_service.DocumentStageProgress:
     properties:
@@ -967,6 +975,8 @@ definitions:
       id:
         type: integer
         x-agent: workspace_id
+      knowledge_data_plane_mode:
+        $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode'
       memory_config:
         $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.MemoryConfig'
       name:
@@ -3082,6 +3092,11 @@ definitions:
       port:
         type: integer
       scheme:
+        type: string
+      ssl_mode:
+        description: |-
+          SSLMode is the libpq sslmode for a dedicated knowledge data plane PG.
+          Ignored by vector stores; empty means "require".
         type: string
       use_default_connection:
         description: Postgres
@@ -5695,6 +5710,14 @@ definitions:
       source_tenant_id:
         type: integer
     type: object
+  github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode:
+    enum:
+    - shared
+    - dedicated
+    type: string
+    x-enum-varnames:
+    - KnowledgeDataPlaneShared
+    - KnowledgeDataPlaneDedicated
   github_com_Tencent_WeKnora_internal_types.KnowledgeFolderNode:
     properties:
       children:
@@ -6296,6 +6319,12 @@ definitions:
     type: object
   github_com_Tencent_WeKnora_internal_types.Membership:
     properties:
+      knowledge_data_plane_mode:
+        allOf:
+        - $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode'
+        description: |-
+          KnowledgeDataPlaneMode lets the UI show workspace-specific settings
+          (data isolation) for whichever workspace is active, not only the home one.
       role:
         $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.TenantRole'
       tenant_id:
@@ -7853,6 +7882,15 @@ definitions:
     properties:
       email:
         type: string
+      knowledge_data_plane_mode:
+        allOf:
+        - $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode'
+        description: |-
+          KnowledgeDataPlaneMode lets a self-service registrant choose whether the
+          workspace created for their account stores knowledge data in the shared
+          control-plane database ("shared", default) or in a dedicated PostgreSQL
+          instance configured later ("dedicated"). Ignored when registration does
+          not create a personal workspace.
       password:
         minLength: 6
         type: string
@@ -9451,6 +9489,11 @@ definitions:
       id:
         description: ID
         type: integer
+      knowledge_data_plane_mode:
+        allOf:
+        - $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode'
+        description: KnowledgeDataPlaneMode is where this workspace stores knowledge
+          data.
       memory_config:
         allOf:
         - $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.MemoryConfig'
@@ -14727,6 +14770,14 @@ definitions:
       description:
         maxLength: 512
         type: string
+      knowledge_data_plane_mode:
+        allOf:
+        - $ref: '#/definitions/github_com_Tencent_WeKnora_internal_types.KnowledgeDataPlaneMode'
+        description: |-
+          KnowledgeDataPlaneMode is optional; empty means shared. Every
+          workspace states its own mode, nothing is inherited. A dedicated workspace starts
+          unconfigured; its PostgreSQL connection is supplied later through
+          the data-plane settings endpoint.
       name:
         maxLength: 128
         minLength: 1

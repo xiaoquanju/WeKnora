@@ -194,6 +194,63 @@ func TestRegister_NilAuthConfigDoesNotPanic(t *testing.T) {
 // SanitizeForLog is for log output only; applying it to credentials
 // rewrites tabs/newlines/control chars before hashing, so a password
 // that registers successfully cannot be used at login.
+func TestRegister_PassesKnowledgeDataPlaneMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bodyMode string
+		want     types.KnowledgeDataPlaneMode
+	}{
+		{name: "default shared", bodyMode: "", want: types.KnowledgeDataPlaneShared},
+		{name: "dedicated", bodyMode: "dedicated", want: types.KnowledgeDataPlaneDedicated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got types.KnowledgeDataPlaneMode
+			us := &stubRegisterUserService{
+				register: func(_ context.Context, req *types.RegisterRequest) (*types.User, error) {
+					got = req.KnowledgeDataPlaneMode
+					return &types.User{ID: "u1", Email: "alice@example.com"}, nil
+				},
+			}
+			h := NewAuthHandler(&config.Config{
+				Auth: &config.AuthConfig{RegistrationMode: config.AuthRegistrationModeSelfServe},
+			}, us, nil, nil, nil)
+			body := validRegisterBody()
+			if tc.bodyMode != "" {
+				body["knowledge_data_plane_mode"] = tc.bodyMode
+			}
+			w := doRegister(t, newRegisterTestRouter(h), body)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			if got != tc.want {
+				t.Fatalf("mode passed to service = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegister_RejectsInvalidKnowledgeDataPlaneMode(t *testing.T) {
+	called := false
+	us := &stubRegisterUserService{
+		register: func(context.Context, *types.RegisterRequest) (*types.User, error) {
+			called = true
+			return &types.User{ID: "u1"}, nil
+		},
+	}
+	h := NewAuthHandler(&config.Config{
+		Auth: &config.AuthConfig{RegistrationMode: config.AuthRegistrationModeSelfServe},
+	}, us, nil, nil, nil)
+	body := validRegisterBody()
+	body["knowledge_data_plane_mode"] = "bogus"
+	w := doRegister(t, newRegisterTestRouter(h), body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if called {
+		t.Fatal("invalid data plane mode reached the user service")
+	}
+}
+
 func TestRegister_PreservesPasswordBytes(t *testing.T) {
 	// Password contains a tab and a newline — both are rewritten by
 	// SanitizeForLog (tab → space, newline → space). The handler must

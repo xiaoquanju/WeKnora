@@ -41,6 +41,11 @@ func (s SharedAgentKBScope) IsAll() bool { return s.all }
 // IsEmpty reports whether the scope authorizes no KBs.
 func (s SharedAgentKBScope) IsEmpty() bool { return !s.all && len(s.ids) == 0 }
 
+// ReachesTenant reports whether the scope can expose any KB of tenantID.
+func (s SharedAgentKBScope) ReachesTenant(tenantID uint64) bool {
+	return tenantID != 0 && s.tenantID == tenantID && !s.IsEmpty()
+}
+
 // IDs returns a copy of the explicit selection. Use IsAll to distinguish a
 // whole-tenant scope from an empty selection; nil never means unrestricted.
 func (s SharedAgentKBScope) IDs() []string { return append([]string{}, s.ids...) }

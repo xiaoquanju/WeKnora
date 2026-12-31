@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -124,6 +125,39 @@ func isContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// dataPlaneEngineResolver holds the resolver installed by the DI container.
+// It is read on every unbound-KB resolution and written when the container
+// starts or shuts down, so the pointer is swapped atomically instead of being a
+// plain package variable.
+var dataPlaneEngineResolver atomic.Pointer[func(ctx context.Context, tenantID uint64) (*CompositeRetrieveEngine, error)]
+
+// SetDataPlaneEngineResolver installs the resolver that serves unbound KBs of a
+// dedicated tenant, or clears it with nil. Safe to call while requests are in
+// flight.
+//
+// The resolver returns (nil, nil) for shared tenants; a non-nil error fails
+// closed instead of silently falling back to the control-plane retriever
+// (which would search the wrong database).
+func SetDataPlaneEngineResolver(
+	resolver func(ctx context.Context, tenantID uint64) (*CompositeRetrieveEngine, error),
+) {
+	if resolver == nil {
+		dataPlaneEngineResolver.Store(nil)
+		return
+	}
+	dataPlaneEngineResolver.Store(&resolver)
+}
+
+// resolveDataPlaneEngine asks the installed resolver whether tenantID owns a
+// dedicated data plane that should serve unbound KBs.
+func resolveDataPlaneEngine(ctx context.Context, tenantID uint64) (*CompositeRetrieveEngine, error) {
+	resolver := dataPlaneEngineResolver.Load()
+	if resolver == nil || *resolver == nil {
+		return nil, nil
+	}
+	return (*resolver)(ctx, tenantID)
+}
+
 // CreateRetrieveEngineForKB returns a CompositeRetrieveEngine resolved from
 // a KB's VectorStore binding.
 //
@@ -154,6 +188,15 @@ func CreateRetrieveEngineForKB(
 	// Normalize nil and empty-string pointer to "unbound" so that callers
 	// cannot accidentally route an empty UUID into GetByStoreID.
 	if vectorStoreID == nil || *vectorStoreID == "" {
+		// Rule 2 of the greenfield data plane design: an unbound KB on a
+		// dedicated tenant uses that tenant's data plane PG retriever.
+		engine, err := resolveDataPlaneEngine(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if engine != nil {
+			return engine, nil
+		}
 		tenantInfo, ok := types.TenantInfoFromContext(ctx)
 		if !ok {
 			return nil, ErrTenantInfoMissing
@@ -181,10 +224,24 @@ func CreateRetrieveEngineFromPayload(
 	vectorStoreID *string,
 ) (*CompositeRetrieveEngine, error) {
 	if vectorStoreID == nil || *vectorStoreID == "" {
+		engine, err := resolveDataPlaneEngine(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if engine != nil {
+			return engine, nil
+		}
 		return NewCompositeRetrieveEngine(registry, effectiveEngines)
 	}
 
 	return resolveBoundEngine(ctx, registry, ownership, tenantID, *vectorStoreID)
+}
+
+// usesServerDatabase reports whether an engine stores its index in the
+// database the server itself is connected to, rather than in an external
+// service with its own endpoint.
+func usesServerDatabase(engine types.RetrieverEngineType) bool {
+	return engine == types.PostgresRetrieverEngineType || engine == types.SQLiteRetrieverEngineType
 }
 
 // resolveBoundEngine is the shared ownership-verified lookup path used by
@@ -237,6 +294,23 @@ func resolveBoundEngine(
 			"reason":    "store engine could not be resolved",
 		})
 		return nil, classifyLookupError(err)
+	}
+
+	// A Postgres or SQLite store has no connection of its own: it uses the
+	// database the server is attached to ("use_default_connection"). For a
+	// dedicated workspace that database is the workspace's own PostgreSQL,
+	// never the shared control plane, so the binding resolves to the data
+	// plane engine. Without this the vectors of an isolated workspace would be
+	// written into the shared database, and retrieval there would come back
+	// empty because its chunks live elsewhere.
+	if usesServerDatabase(svc.EngineType()) {
+		engine, err := resolveDataPlaneEngine(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if engine != nil {
+			return engine, nil
+		}
 	}
 
 	// Build the composite directly from the resolved service.

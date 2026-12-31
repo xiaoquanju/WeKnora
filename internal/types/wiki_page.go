@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"gorm.io/gorm"
 )
 
@@ -941,4 +942,35 @@ func (p *WikiPage) BuiltFrom(knowledgeIDs map[string]struct{}) bool {
 		}
 	}
 	return false
+}
+
+// BeforeCreate assigns tenant-routable IDs to the wiki family. Pages, folders,
+// revisions and issues share the wp_ prefix: they live on the same data plane
+// and are routed by the tenant encoded in the ID.
+func (p *WikiPage) BeforeCreate(*gorm.DB) error {
+	if p.ID == "" {
+		p.ID = dataplaneid.NewWikiPageID(p.TenantID)
+	}
+	return nil
+}
+
+func (f *WikiFolder) BeforeCreate(*gorm.DB) error {
+	if f.ID == "" {
+		f.ID = dataplaneid.NewWikiPageID(f.TenantID)
+	}
+	return nil
+}
+
+func (r *WikiPageRevision) BeforeCreate(*gorm.DB) error {
+	if r.ID == "" {
+		r.ID = dataplaneid.NewWikiPageID(r.TenantID)
+	}
+	return nil
+}
+
+func (i *WikiPageIssue) BeforeCreate(*gorm.DB) error {
+	if i.ID == "" {
+		i.ID = dataplaneid.NewWikiPageID(i.TenantID)
+	}
+	return nil
 }

@@ -88,5 +88,8 @@ func applyAuthSession(c *gin.Context, s authSession) {
 		userID = s.User.ID
 	}
 	ctx = types.WithCaller(ctx, types.Caller{TenantID: s.TenantID, UserID: userID, Role: s.Role})
+	// Every authenticated request is external: routable IDs it supplies must
+	// not open a dedicated tenant's plane the caller cannot reach.
+	ctx = types.WithDataPlaneIDGuard(ctx)
 	c.Request = c.Request.WithContext(ctx)
 }

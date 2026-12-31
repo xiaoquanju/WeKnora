@@ -10,6 +10,7 @@ export default {
     count: '啟動數量（1–100）',
     batchLimit: '最多啟動',
     totalCount: '共 {count} 份資料',
+    unavailableTenants: '以下空間的資料庫暫時連不上，它們的資料沒有顯示：{ids}',
     batchStart: '批次整理 Wiki',
     confirmBatchScoped: '依目前搜尋「{search}」，從等待最久的資料開始，安排最多 {count} 份 Wiki 待辦？',
     confirmBatchAll: '從全平台等待最久的資料開始，安排最多 {count} 份 Wiki 待辦？',

@@ -1007,8 +1007,15 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 		vectorStoreIDSnapshot    *string
 		storageBackendIDSnapshot *string
 		storageProviderSnapshot  string
+		// ownerTenantID keys every owner-scoped cleanup. The caller's context
+		// tenant is only the actor; for a KB reached through a share it is not
+		// the tenant whose rows and data plane hold the KB.
+		ownerTenantID = tenantID
 	)
 	if kb != nil {
+		if kb.TenantID != 0 {
+			ownerTenantID = kb.TenantID
+		}
 		vectorStoreIDSnapshot = kb.VectorStoreID
 		storageBackendIDSnapshot = kb.StorageBackendID
 		storageProviderSnapshot = kb.GetStorageProvider()
@@ -1041,7 +1048,7 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 	kbCleanupCtx, cancelKBCleanup := context.WithTimeout(
 		context.WithoutCancel(ctx), kbTaskCleanupTimeout,
 	)
-	s.cleanupTasksForKnowledgeBase(kbCleanupCtx, id, nil, nil)
+	s.cleanupTasksForKnowledgeBase(kbCleanupCtx, ownerTenantID, id, nil, nil)
 	cancelKBCleanup()
 
 	// Step 1b: Remove all organization shares for this KB so org settings no longer show them
@@ -1064,7 +1071,7 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 
 	// Step 2: Enqueue async task for heavy cleanup operations
 	payload := types.KBDeletePayload{
-		TenantID:         tenantID,
+		TenantID:         ownerTenantID,
 		KnowledgeBaseID:  id,
 		DataSourceIDs:    dataSourceIDs,
 		EffectiveEngines: tenantInfo.GetEffectiveEngines(),
@@ -1150,7 +1157,7 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 		// return path, including retryable failures and cancellation.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kbTaskCleanupTimeout)
 		defer cancel()
-		s.cleanupTasksForKnowledgeBase(cleanupCtx, kbID, knowledgeIDs, payload.DataSourceIDs)
+		s.cleanupTasksForKnowledgeBase(cleanupCtx, tenantID, kbID, knowledgeIDs, payload.DataSourceIDs)
 	}()
 
 	logger.Infof(ctx, "Processing KB delete task for knowledge base: %s", kbID)
@@ -1173,7 +1180,7 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 	// Repeat the best-effort queue scrub with document IDs. Some batch tasks
 	// only carry knowledge_id(s), and active work from the first pass may have
 	// enqueued another downstream task before cancellation reached it.
-	s.cleanupTasksForKnowledgeBase(ctx, kbID, knowledgeIDs, payload.DataSourceIDs)
+	s.cleanupTasksForKnowledgeBase(ctx, tenantID, kbID, knowledgeIDs, payload.DataSourceIDs)
 
 	// Step 2: Delete all knowledge entries and their resources
 	if len(knowledgeList) > 0 {
@@ -1370,6 +1377,7 @@ func (s *knowledgeBaseService) cancelTasksForKnowledgeBase(
 // recreate Redis triggers for a KB that no longer exists.
 func (s *knowledgeBaseService) cleanupTasksForKnowledgeBase(
 	ctx context.Context,
+	ownerTenantID uint64,
 	kbID string,
 	knowledgeIDs []string,
 	dataSourceIDs []string,
@@ -1384,6 +1392,20 @@ func (s *knowledgeBaseService) cleanupTasksForKnowledgeBase(
 		// fence that prevents startup recovery from reviving this KB.
 		if err := cleaner.DeleteByScope(ctx, types.TaskScopeKnowledgeBase, kbID); err != nil {
 			logger.Warnf(ctx, "Failed to clear durable tasks for deleted KB %s: %v", kbID, err)
+		}
+	}
+	// The Wiki ingest ledger is control-plane state that outlives its queue row
+	// and has no cascade to the knowledge plane, so a deleted KB must clear it
+	// explicitly or the rows accumulate forever.
+	if ledger, ok := s.taskPendingRepo.(interfaces.WikiIngestResultCleaner); ok {
+		// Key the ledger by the KB owner, not the caller's context tenant: a
+		// cross-tenant (shared) caller would otherwise scrub nothing and leave
+		// the owner's rows behind.
+		if ownerTenantID == 0 {
+			logger.Warnf(ctx,
+				"Skipped wiki ingest ledger cleanup for deleted KB %s: owner tenant unknown", kbID)
+		} else if err := ledger.DeleteWikiIngestResultsByKnowledgeBase(ctx, ownerTenantID, kbID); err != nil {
+			logger.Warnf(ctx, "Failed to clear wiki ingest ledger for deleted KB %s: %v", kbID, err)
 		}
 	}
 	s.cancelTasksForKnowledgeBase(ctx, kbID, knowledgeIDs, dataSourceIDs)

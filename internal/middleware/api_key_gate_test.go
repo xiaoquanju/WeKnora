@@ -54,8 +54,56 @@ func concretePath(tmpl string) string {
 		return "/api/v1/knowledge-bases/kb-1/knowledge/file"
 	case "/api/v1/tenants/kv/:key":
 		return "/api/v1/tenants/kv/some-key"
+	case "/api/v1/tenants/:id/data-plane":
+		return "/api/v1/tenants/10001/data-plane"
 	default:
 		return tmpl
+	}
+}
+
+// A platform key reaches every workspace, so a route may require a
+// platform-wide capability IN ADDITION to the any-of grant — never instead of
+// it, and never skippable through full access.
+func TestGatePlatformCapabilitiesAreAdditional(t *testing.T) {
+	a := NewAPIKeyRouteAuthorizer()
+	const path = "/api/v1/tenants/:id/data-plane"
+	a.Register(http.MethodPut, path,
+		APIKeyRoutePolicy{RequireFullAccess: true}.
+			WithCapability(types.APIKeyCapabilityManageTenantSettings).
+			WithPlatformCapability(types.APIKeyCapabilitySystemTenantsManage))
+
+	workspaceKey := &types.TenantAPIKeyScope{
+		Capabilities: types.StringArray{string(types.APIKeyCapabilityManageTenantSettings)},
+	}
+	if !runGate(t, a, workspaceKey, http.MethodPut, path) {
+		t.Fatal("a workspace key with manage_tenant_settings must pass")
+	}
+
+	platformWithout := &types.TenantAPIKeyScope{
+		ScopeType:    types.APIKeyScopePlatform,
+		Capabilities: types.StringArray{string(types.APIKeyCapabilityManageTenantSettings)},
+	}
+	if runGate(t, a, platformWithout, http.MethodPut, path) {
+		t.Fatal("a platform key without system_tenants_manage must be denied")
+	}
+
+	platformFullAccess := &types.TenantAPIKeyScope{
+		ScopeType:  types.APIKeyScopePlatform,
+		FullAccess: true,
+	}
+	if runGate(t, a, platformFullAccess, http.MethodPut, path) {
+		t.Fatal("full access must not bypass the platform-wide requirement")
+	}
+
+	platformWith := &types.TenantAPIKeyScope{
+		ScopeType: types.APIKeyScopePlatform,
+		Capabilities: types.StringArray{
+			string(types.APIKeyCapabilityManageTenantSettings),
+			string(types.APIKeyCapabilitySystemTenantsManage),
+		},
+	}
+	if !runGate(t, a, platformWith, http.MethodPut, path) {
+		t.Fatal("a platform key carrying both capabilities must pass")
 	}
 }
 

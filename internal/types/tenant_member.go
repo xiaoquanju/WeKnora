@@ -118,6 +118,9 @@ type Membership struct {
 	TenantID   uint64     `json:"tenant_id"`
 	TenantName string     `json:"tenant_name"`
 	Role       TenantRole `json:"role"`
+	// KnowledgeDataPlaneMode lets the UI show workspace-specific settings
+	// (data isolation) for whichever workspace is active, not only the home one.
+	KnowledgeDataPlaneMode KnowledgeDataPlaneMode `json:"knowledge_data_plane_mode,omitempty"`
 }
 
 // TenantMemberResponse is the API projection of a TenantMember row joined

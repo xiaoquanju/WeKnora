@@ -10,12 +10,21 @@ import (
 )
 
 type graphSearchEvidenceRepository struct {
-	db *gorm.DB
+	db     *gorm.DB
+	router interfaces.DataPlaneRouter
 }
 
 // NewGraphSearchEvidenceRepository constructs the scoped live-source projection.
 func NewGraphSearchEvidenceRepository(db *gorm.DB) interfaces.GraphSearchEvidenceRepository {
 	return &graphSearchEvidenceRepository{db: db}
+}
+
+// NewGraphSearchEvidenceRepositoryWithRouter constructs a data-plane-aware
+// scoped live-source projection.
+func NewGraphSearchEvidenceRepositoryWithRouter(
+	db *gorm.DB, router interfaces.DataPlaneRouter,
+) interfaces.GraphSearchEvidenceRepository {
+	return &graphSearchEvidenceRepository{db: db, router: router}
 }
 
 func (r *graphSearchEvidenceRepository) GetGraphSourceChunks(
@@ -28,11 +37,15 @@ func (r *graphSearchEvidenceRepository) GetGraphSourceChunks(
 	if len(ids) == 0 {
 		return rows, nil
 	}
+	db, err := dbForTenant(ctx, r.router, r.db, tenantID)
+	if err != nil {
+		return nil, err
+	}
 	// Explicit soft-delete predicates are necessary: Table/Joins do not apply
 	// the two models' GORM default scopes. SUBSTR is supported by every SQL
 	// backend; fetching one extra character detects clipping without loading
 	// unbounded content or doing a second, racy metadata-to-content lookup.
-	err := r.db.WithContext(ctx).Table("chunks AS c").
+	err = db.WithContext(ctx).Table("chunks AS c").
 		Select(`c.id, c.tenant_id, c.knowledge_base_id, c.knowledge_id,
 			c.chunk_index, c.start_at, c.end_at,
 			SUBSTR(c.content, 1, ?) AS content, SUBSTR(k.title, 1, 513) AS title`,

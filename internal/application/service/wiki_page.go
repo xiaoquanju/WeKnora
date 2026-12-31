@@ -14,11 +14,11 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -131,9 +131,6 @@ func (s *wikiPageService) GetOrCreatePage(ctx context.Context, page *types.WikiP
 // for both strict and idempotent page creation: defaults, citation
 // stripping, out-link parsing and folder resolution.
 func (s *wikiPageService) prepareWikiPageForCreate(ctx context.Context, page *types.WikiPage) error {
-	if page.ID == "" {
-		page.ID = uuid.New().String()
-	}
 	if page.Slug == "" {
 		return errors.New("wiki page slug is required")
 	}
@@ -146,6 +143,11 @@ func (s *wikiPageService) prepareWikiPageForCreate(ctx context.Context, page *ty
 			return errors.New("workspace context unavailable")
 		}
 		page.TenantID = tenantID
+	}
+	// The ID must be tenant-routable before anything copies it (source refs,
+	// links, revisions), so it is assigned once the tenant is known.
+	if page.ID == "" {
+		page.ID = dataplaneid.NewWikiPageID(page.TenantID)
 	}
 	if page.Status == "" {
 		page.Status = types.WikiPageStatusPublished
@@ -413,7 +415,7 @@ func (s *wikiPageService) UpdateAutoLinkedContent(ctx context.Context, page *typ
 // not whoever is performing the write that supersedes it.
 func revisionFromPage(p *types.WikiPage) *types.WikiPageRevision {
 	return &types.WikiPageRevision{
-		ID:              uuid.New().String(),
+		ID:              dataplaneid.NewWikiPageID(p.TenantID),
 		TenantID:        p.TenantID,
 		KnowledgeBaseID: p.KnowledgeBaseID,
 		PageID:          p.ID,
@@ -1689,7 +1691,7 @@ func (s *wikiPageService) createDefaultPage(ctx context.Context, kbID string, sl
 	}
 
 	page := &types.WikiPage{
-		ID:              uuid.New().String(),
+		ID:              dataplaneid.NewWikiPageID(kb.TenantID),
 		TenantID:        kb.TenantID,
 		KnowledgeBaseID: kbID,
 		Slug:            slug,
@@ -1788,7 +1790,7 @@ func removeString(slice []string, s string) types.StringArray {
 // CreateIssue logs a new issue for a wiki page
 func (s *wikiPageService) CreateIssue(ctx context.Context, issue *types.WikiPageIssue) (*types.WikiPageIssue, error) {
 	if issue.ID == "" {
-		issue.ID = uuid.New().String()
+		issue.ID = dataplaneid.NewWikiPageID(issue.TenantID)
 	}
 	if err := s.repo.CreateIssue(ctx, issue); err != nil {
 		return nil, fmt.Errorf("create wiki page issue: %w", err)
@@ -1969,7 +1971,7 @@ func (s *wikiPageService) CreateFolder(
 	}
 	now := time.Now()
 	folder := &types.WikiFolder{
-		ID:              uuid.New().String(),
+		ID:              dataplaneid.NewWikiPageID(tenantID),
 		TenantID:        tenantID,
 		KnowledgeBaseID: kbID,
 		ParentID:        parentID,
@@ -2009,7 +2011,7 @@ func (s *wikiPageService) FindOrCreateFolderPath(
 			}
 			now := time.Now()
 			child = &types.WikiFolder{
-				ID:              uuid.New().String(),
+				ID:              dataplaneid.NewWikiPageID(tenantID),
 				TenantID:        tenantID,
 				KnowledgeBaseID: kbID,
 				ParentID:        parentID,

@@ -92,9 +92,9 @@ func readWikiClaim(tx *gorm.DB, claim types.WikiProgressClaim) (*types.TaskPendi
 	return &row, nil
 }
 
-// wikiProgressOwnersActive 在短事务中确认租户、知识库及 ingest 源文档仍有效。
+// wikiControlOwnersActive 在短事务中确认租户与知识库仍有效（控制面）。
 // retract 允许源文档已删除，因为它正负责撤回该文档的旧贡献。
-func wikiProgressOwnersActive(tx *gorm.DB, claims []types.WikiProgressClaim) error {
+func wikiControlOwnersActive(tx *gorm.DB, claims []types.WikiProgressClaim) error {
 	claim := claims[0]
 	for _, query := range []*gorm.DB{
 		tx.Model(&types.Tenant{}).Select("id").Where("id = ?", claim.TenantID),
@@ -109,7 +109,13 @@ func wikiProgressOwnersActive(tx *gorm.DB, claims []types.WikiProgressClaim) err
 			return err
 		}
 	}
-	// 同批可能包含同文档多个事件，去重后按文档 ID 加锁，避免与另一个批次形成反向锁序。
+	return nil
+}
+
+// wikiSourceOwnersActive 确认 ingest 源文档仍有效（知识面）。
+// 同批可能包含同文档多个事件，去重后按文档 ID 加锁，避免与另一个批次形成反向锁序。
+func wikiSourceOwnersActive(tx *gorm.DB, claims []types.WikiProgressClaim) error {
+	claim := claims[0]
 	ids := make(map[string]struct{})
 	for _, claim := range claims {
 		if claim.Op == wikiProgressIngestOp {
@@ -141,6 +147,64 @@ func wikiProgressOwnersActive(tx *gorm.DB, claims []types.WikiProgressClaim) err
 		}
 	}
 	return nil
+}
+
+// wikiProgressOwnerSteps 按既定锁序返回归属检查的平面步骤：源代次屏障与租户/知识库
+// 在控制面，源文档在知识面。共享租户仍然只有一个事务，锁序与原子性完全不变。
+//
+// ownerGone 记录归属失效，后续控制面步骤据此区分“仍持有正确领取”与“失主”。
+func wikiProgressOwnerSteps(
+	claims []types.WikiProgressClaim, ownerGone *bool,
+) []planeStep {
+	return []planeStep{
+		controlStep(func(tx *gorm.DB) error {
+			if err := lockWikiSourceAttempts(tx, claims); err != nil {
+				return err
+			}
+			if err := wikiControlOwnersActive(tx, claims); err != nil {
+				if errors.Is(err, types.ErrWikiProgressOwnerGone) {
+					*ownerGone = true
+					return nil
+				}
+				return err
+			}
+			return nil
+		}),
+		dataStep(func(tx *gorm.DB) error {
+			if *ownerGone {
+				return nil
+			}
+			if err := wikiSourceOwnersActive(tx, claims); err != nil {
+				if errors.Is(err, types.ErrWikiProgressOwnerGone) {
+					*ownerGone = true
+					return nil
+				}
+				return err
+			}
+			return nil
+		}),
+	}
+}
+
+// lockWikiClaimsTx 在已通过归属检查后锁定有序队列行（控制面）。
+func lockWikiClaimsTx(tx *gorm.DB, ordered []types.WikiProgressClaim) error {
+	for _, claim := range ordered {
+		if _, err := lockWikiClaim(tx, claim); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveWikiOwnerGone 只有仍持有正确领取才能报告“归属已失效”；错误归属或旧代次仍是失主。
+// 此分支不获取队列锁，保持归属在前的写入锁序。
+func resolveWikiOwnerGone(tx *gorm.DB, ordered []types.WikiProgressClaim) error {
+	for _, claim := range ordered {
+		if _, claimErr := readWikiClaim(tx, claim); claimErr != nil {
+			return claimErr
+		}
+	}
+	return types.ErrWikiProgressOwnerGone
 }
 
 // lockWikiSourceAttempts pairs with migration 140's shared span-writer fence.
@@ -192,39 +256,125 @@ func lockWikiSourceAttempts(tx *gorm.DB, claims []types.WikiProgressClaim) error
 	return nil
 }
 
-// lockWikiProgressClaims 先锁源代次、归属，再锁有序队列行，保持所有写路径的锁序一致。
-func lockWikiProgressClaims(
-	tx *gorm.DB,
-	claims []types.WikiProgressClaim,
-	active bool,
-) ([]types.WikiProgressClaim, error) {
+// wikiClaimLock carries one authorized claim batch across plane steps.
+//
+// The former single transaction locked the source-attempt fence, the owners and
+// the queue rows in one go. A dedicated tenant cannot join the control plane
+// with the knowledge plane, so the fence and control owners, the knowledge
+// documents and the queue rows become separate steps in the same order. A
+// shared tenant still runs every step inside one transaction, which keeps the
+// lock order and the atomicity exactly as before.
+type wikiClaimLock struct {
+	ordered   []types.WikiProgressClaim
+	ownerGone bool
+}
+
+// newWikiClaimLock fixes the lock order and rejects duplicate IDs carrying
+// different claim information.
+func newWikiClaimLock(claims []types.WikiProgressClaim) (*wikiClaimLock, error) {
 	ordered, err := orderedWikiClaims(claims)
 	if err != nil {
 		return nil, err
 	}
-	if active {
-		if err := lockWikiSourceAttempts(tx, ordered); err != nil {
+	return &wikiClaimLock{ordered: ordered}, nil
+}
+
+func (l *wikiClaimLock) tenantID() uint64 { return l.ordered[0].TenantID }
+
+// ownerSteps checks the source-attempt fence and every owner before any queue
+// row is locked.
+func (l *wikiClaimLock) ownerSteps() []planeStep {
+	return wikiProgressOwnerSteps(l.ordered, &l.ownerGone)
+}
+
+// claimStep locks the ordered queue rows and runs the caller's control work.
+//
+// The fence is re-acquired here because a dedicated tenant committed the
+// previous control step before it reached the knowledge plane: a newer source
+// attempt that landed in between must still be rejected before this write.
+func (l *wikiClaimLock) claimStep(work func(control *gorm.DB) error) planeStep {
+	return controlStep(func(control *gorm.DB) error {
+		if l.ownerGone {
+			return resolveWikiOwnerGone(control, l.ordered)
+		}
+		if err := lockWikiSourceAttempts(control, l.ordered); err != nil {
+			return err
+		}
+		if err := lockWikiClaimsTx(control, l.ordered); err != nil {
+			return err
+		}
+		return work(control)
+	})
+}
+
+// readWikiPageProgressTx requires the plan and the requested page to exist for
+// every ordered claim. The caller must already hold the queue row locks, so the
+// plan and the receipts come from the same stable state.
+func readWikiPageProgressTx(
+	tx *gorm.DB, ordered []types.WikiProgressClaim, slug string,
+) ([]types.WikiIngestPageProgress, error) {
+	pages := make([]types.WikiIngestPageProgress, 0, len(ordered))
+	for _, claim := range ordered {
+		current, err := wikiSourceAttemptSnapshot(tx, claim, false)
+		if err != nil {
 			return nil, err
 		}
-		if err := wikiProgressOwnersActive(tx, ordered); err != nil {
-			if errors.Is(err, types.ErrWikiProgressOwnerGone) {
-				// 只有仍持有正确领取才能报告“归属已失效”；错误归属或旧代次仍是失主。
-				// 此分支直接回滚，不获取队列锁，保持归属在前的写入锁序。
-				for _, claim := range ordered {
-					if _, claimErr := readWikiClaim(tx, claim); claimErr != nil {
-						return nil, claimErr
-					}
-				}
+		var plan types.WikiIngestPlan
+		if err := tx.
+			Select(
+				"pending_op_id", "tenant_id", "knowledge_base_id", "knowledge_id", "op", "attempt", "source_attempt",
+			).
+			Where("pending_op_id = ?", claim.PendingOpID).Take(&plan).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, types.ErrWikiProgressPlanMissing
 			}
 			return nil, err
 		}
-	}
-	for _, claim := range ordered {
-		if _, err := lockWikiClaim(tx, claim); err != nil {
+		if plan.TenantID != claim.TenantID || plan.KnowledgeBaseID != claim.KnowledgeBaseID ||
+			plan.KnowledgeID != claim.KnowledgeID || plan.Op != claim.Op || plan.Attempt != claim.Attempt {
+			return nil, types.ErrWikiProgressClaimLost
+		}
+		if claim.Op == wikiProgressIngestOp && current > plan.SourceAttempt {
+			return nil, types.ErrWikiProgressOwnerGone
+		}
+		var page types.WikiIngestPageProgress
+		if err := wikiProgressRowLock(tx, "UPDATE").
+			Where("pending_op_id = ? AND slug = ?", claim.PendingOpID, slug).Take(&page).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, types.ErrWikiProgressPlanMissing
+			}
 			return nil, err
 		}
+		pages = append(pages, page)
 	}
-	return ordered, nil
+	return pages, nil
+}
+
+// newWikiPageLock rejects a commit without a slug or without claims before any
+// row is read.
+func newWikiPageLock(commit types.WikiPageProgressCommit) (*wikiClaimLock, error) {
+	if strings.TrimSpace(commit.Slug) == "" {
+		return nil, types.ErrWikiProgressPlanMissing
+	}
+	return newWikiClaimLock(commit.Claims)
+}
+
+// pageSteps authorizes one slug commit: owners first, then the queue rows, the
+// plan and the requested receipts on the control plane. The work callback runs
+// inside the same control step that holds the queue row locks, so a caller may
+// read and write receipts atomically; a cross-plane caller captures what it
+// needs for its later steps instead.
+func (l *wikiClaimLock) pageSteps(
+	slug string,
+	work func(control *gorm.DB, claims []types.WikiProgressClaim, pages []types.WikiIngestPageProgress) error,
+) []planeStep {
+	return append(l.ownerSteps(), l.claimStep(func(control *gorm.DB) error {
+		pages, err := readWikiPageProgressTx(control, l.ordered, slug)
+		if err != nil {
+			return err
+		}
+		return work(control, l.ordered, pages)
+	}))
 }
 
 // readWikiPlanTx 只在持有对应队列行锁时调用，因此计划和回执来自同一轮稳定状态。
@@ -295,16 +445,20 @@ func (r *taskPendingOpsRepository) LoadWikiIngestPlan(
 	ctx context.Context,
 	claim types.WikiProgressClaim,
 ) (*types.WikiIngestPlanState, error) {
+	lock, err := newWikiClaimLock([]types.WikiProgressClaim{claim})
+	if err != nil {
+		return nil, err
+	}
 	var state *types.WikiIngestPlanState
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err := lockWikiProgressClaims(tx, []types.WikiProgressClaim{claim}, true); err != nil {
-			return err
-		}
+	steps := append(lock.ownerSteps(), lock.claimStep(func(control *gorm.DB) error {
 		var err error
-		state, err = readWikiPlanSnapshotTx(tx, claim, true)
+		state, err = readWikiPlanSnapshotTx(control, claim, true)
 		return err
-	})
-	return state, err
+	}))
+	if err := runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...); err != nil {
+		return state, err
+	}
+	return state, nil
 }
 
 // enqueueWikiProgressHandoffBatch 将授权和交接批行的插入放在同一短事务。
@@ -315,11 +469,12 @@ func (r *taskPendingOpsRepository) enqueueWikiProgressHandoffBatch(
 	if len(ops) == 0 || ops[0].TaskType != types.TypeWikiFinalize {
 		return false, types.ErrWikiProgressClaimLost
 	}
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ordered, err := lockWikiProgressClaims(tx, claims, true)
-		if err != nil {
-			return err
-		}
+	lock, err := newWikiClaimLock(claims)
+	if err != nil {
+		return false, err
+	}
+	steps := append(lock.ownerSteps(), lock.claimStep(func(tx *gorm.DB) error {
+		ordered := lock.ordered
 		fresh := make(map[string]bool)
 		wanted := make(map[string]bool)
 		for _, op := range ops {
@@ -374,19 +529,18 @@ func (r *taskPendingOpsRepository) enqueueWikiProgressHandoffBatch(
 			return tx.Create(pending[0]).Error
 		}
 		return tx.CreateInBatches(pending, 100).Error
-	})
+	}))
+	err = runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 	return err == nil, err
 }
 
-// lockWikiPublication 在同一发布事务内复验持久授权；不能把进程内版本目标当作当前领取权。
-func lockWikiPublication(tx *gorm.DB, publication types.WikiPagePublication) error {
+// authorizeWikiPublication 在同一发布步骤内复验持久授权；不能把进程内版本目标当作当前领取权。
+func authorizeWikiPublication(control *gorm.DB, publication types.WikiPagePublication) error {
 	if publication.Claim.TenantID != publication.TenantID ||
 		publication.Claim.KnowledgeBaseID != publication.KnowledgeBaseID {
 		return types.ErrWikiProgressClaimLost
 	}
-	_, receipts, err := lockWikiPageProgress(tx, types.WikiPageProgressCommit{
-		Claims: []types.WikiProgressClaim{publication.Claim}, Slug: publication.Slug,
-	})
+	receipts, err := readWikiPageProgressTx(control, []types.WikiProgressClaim{publication.Claim}, publication.Slug)
 	if err != nil {
 		return err
 	}
@@ -420,10 +574,11 @@ func (r *taskPendingOpsRepository) SaveWikiIngestPlan(
 	}
 	sort.Strings(orderedSlugs)
 	var state *types.WikiIngestPlanState
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err := lockWikiProgressClaims(tx, []types.WikiProgressClaim{claim}, true); err != nil {
-			return err
-		}
+	lock, err := newWikiClaimLock([]types.WikiProgressClaim{claim})
+	if err != nil {
+		return nil, err
+	}
+	steps := append(lock.ownerSteps(), lock.claimStep(func(tx *gorm.DB) error {
 		existing, err := readWikiPlanSnapshotTx(tx, claim, false)
 		if err != nil {
 			return err
@@ -451,60 +606,14 @@ func (r *taskPendingOpsRepository) SaveWikiIngestPlan(
 		}
 		state, err = readWikiPlanSnapshotTx(tx, claim, false)
 		return err
-	})
-	return state, err
+	}))
+	if err := runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...); err != nil {
+		return nil, err
+	}
+	return state, nil
 }
 
-// lockWikiPageProgress 要求计划和指定页都存在；不能从一个迟到模型结果凭空创建进度。
-func lockWikiPageProgress(
-	tx *gorm.DB,
-	commit types.WikiPageProgressCommit,
-) ([]types.WikiProgressClaim, []types.WikiIngestPageProgress, error) {
-	if strings.TrimSpace(commit.Slug) == "" {
-		return nil, nil, types.ErrWikiProgressPlanMissing
-	}
-	claims, err := lockWikiProgressClaims(tx, commit.Claims, true)
-	if err != nil {
-		return nil, nil, err
-	}
-	pages := make([]types.WikiIngestPageProgress, 0, len(claims))
-	for _, claim := range claims {
-		current, err := wikiSourceAttemptSnapshot(tx, claim, false)
-		if err != nil {
-			return nil, nil, err
-		}
-		var plan types.WikiIngestPlan
-		if err := tx.
-			Select(
-				"pending_op_id", "tenant_id", "knowledge_base_id", "knowledge_id", "op", "attempt", "source_attempt",
-			).
-			Where("pending_op_id = ?", claim.PendingOpID).Take(&plan).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, nil, types.ErrWikiProgressPlanMissing
-			}
-			return nil, nil, err
-		}
-		if plan.TenantID != claim.TenantID || plan.KnowledgeBaseID != claim.KnowledgeBaseID ||
-			plan.KnowledgeID != claim.KnowledgeID || plan.Op != claim.Op || plan.Attempt != claim.Attempt {
-			return nil, nil, types.ErrWikiProgressClaimLost
-		}
-		if claim.Op == wikiProgressIngestOp && current > plan.SourceAttempt {
-			return nil, nil, types.ErrWikiProgressOwnerGone
-		}
-		var page types.WikiIngestPageProgress
-		if err := wikiProgressRowLock(tx, "UPDATE").
-			Where("pending_op_id = ? AND slug = ?", claim.PendingOpID, commit.Slug).Take(&page).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, nil, types.ErrWikiProgressPlanMissing
-			}
-			return nil, nil, err
-		}
-		pages = append(pages, page)
-	}
-	return claims, pages, nil
-}
-
-// markWikiPagesApplied 只在页写同一事务内使用，任何回执失败都会回滚页面和 revision。
+// markWikiPagesApplied 只在页写同一逻辑步骤内使用，任何回执失败都会回滚页面和 revision。
 func markWikiPagesApplied(
 	tx *gorm.DB,
 	claims []types.WikiProgressClaim,
@@ -540,6 +649,14 @@ func markWikiPagesApplied(
 }
 
 // withWikiPageProgressWrite 将主页面保存与所有贡献回执一起提交，不扩展普通页面写入的事务范围。
+//
+// 控制面授权（归属、队列行、计划与回执）先行，知识面按版本 CAS 写页面，控制面最后
+// 标记回执。共享租户仍然只有一个事务，原子性与锁序完全不变；独立租户在页面已提交而
+// 回执失败时只会留下“页面已写、回执未标”的状态，重试会被版本 CAS 拒绝，而不会重复应用。
+//
+// 回执最后标记同样是有意为之：先标回执再写页面会在页面写入失败时丢掉这次贡献。
+// 独立租户留下的“页面已写、回执未标”由 housekeeping Sweep A 兜底——文档停在
+// finalizing 超过阈值后会被置为失败并写明停滞位置，不会永久卡住。
 func (r *wikiPageRepository) withWikiPageProgressWrite(
 	ctx context.Context,
 	page *types.WikiPage,
@@ -553,15 +670,18 @@ func (r *wikiPageRepository) withWikiPageProgressWrite(
 	if page == nil || page.Slug != commit.Slug {
 		return types.ErrWikiProgressClaimLost
 	}
+	lock, err := newWikiPageLock(*commit)
+	if err != nil {
+		return err
+	}
 	originalVersion := page.Version
 	originalContributionVersion := page.ContributionVersion
 	originalSnapshot := page.ProgressSnapshot
 	originalInLinks := page.InLinks
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		claims, progress, err := lockWikiPageProgress(tx, *commit)
-		if err != nil {
-			return err
-		}
+	oldLinks := types.StringArray{}
+	steps := lock.pageSteps(commit.Slug, func(
+		_ *gorm.DB, claims []types.WikiProgressClaim, progress []types.WikiIngestPageProgress,
+	) error {
 		if page.TenantID != claims[0].TenantID || page.KnowledgeBaseID != claims[0].KnowledgeBaseID {
 			return types.ErrWikiProgressClaimLost
 		}
@@ -570,49 +690,55 @@ func (r *wikiPageRepository) withWikiPageProgressWrite(
 				return types.ErrWikiProgressAlreadyApplied
 			}
 		}
-		oldLinks := types.StringArray{}
-		if !create {
-			var previous types.WikiPage
-			err := wikiProgressRowLock(tx, "UPDATE").
-				Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND slug = ?",
-					page.ID, page.TenantID, page.KnowledgeBaseID, page.Slug).Take(&previous).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrWikiPageNotFound
-			}
-			if err != nil {
-				return err
-			}
-			storedSnapshot, err := types.WikiPageProgressSnapshot(&previous)
-			if err != nil {
-				return err
-			}
-			if previous.Version != originalVersion || originalSnapshot == "" || storedSnapshot != originalSnapshot {
-				return ErrWikiPageConflict
-			}
-			// 反链有独立的原子维护入口，不让主页面的旧快照覆盖它的新结果。
-			page.InLinks = append(types.StringArray{}, previous.InLinks...)
-			oldLinks = append(types.StringArray{}, previous.OutLinks...)
-		}
-		if len(commit.Contributions) > 0 {
-			if err := prepareWikiContributions(tx, page, claims, commit.Contributions); err != nil {
-				return err
-			}
-			page.ContributionVersion++
-		}
-		if err := write(tx); err != nil {
-			return err
-		}
-		if err := writeWikiContributions(tx, page.ID, commit.Contributions); err != nil {
-			return err
-		}
-		if err := markWikiPagesApplied(tx, claims, commit.Slug, types.WikiIngestPageProgress{
-			PageID: page.ID, PageVersion: page.Version, Changed: true,
-			OldOutLinks: oldLinks, NewOutLinks: page.OutLinks,
-		}); err != nil {
-			return err
-		}
-		return refreshWikiPageProgressSnapshot(tx, page)
+		return nil
 	})
+	steps = append(steps,
+		dataStep(func(tx *gorm.DB) error {
+			if !create {
+				var previous types.WikiPage
+				err := wikiProgressRowLock(tx, "UPDATE").
+					Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND slug = ?",
+						page.ID, page.TenantID, page.KnowledgeBaseID, page.Slug).Take(&previous).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrWikiPageNotFound
+				}
+				if err != nil {
+					return err
+				}
+				storedSnapshot, err := types.WikiPageProgressSnapshot(&previous)
+				if err != nil {
+					return err
+				}
+				if previous.Version != originalVersion || originalSnapshot == "" || storedSnapshot != originalSnapshot {
+					return ErrWikiPageConflict
+				}
+				// 反链有独立的原子维护入口，不让主页面的旧快照覆盖它的新结果。
+				page.InLinks = append(types.StringArray{}, previous.InLinks...)
+				oldLinks = append(types.StringArray{}, previous.OutLinks...)
+			}
+			// 贡献行挂在页面上，与页面同处知识面；归属已在上一步的队列行锁内核对过。
+			if len(commit.Contributions) > 0 {
+				if err := prepareWikiContributions(tx, page, lock.ordered, commit.Contributions); err != nil {
+					return err
+				}
+				page.ContributionVersion++
+			}
+			if err := write(tx); err != nil {
+				return err
+			}
+			if err := writeWikiContributions(tx, page.ID, commit.Contributions); err != nil {
+				return err
+			}
+			return refreshWikiPageProgressSnapshot(tx, page)
+		}),
+		controlStep(func(control *gorm.DB) error {
+			return markWikiPagesApplied(control, lock.ordered, commit.Slug, types.WikiIngestPageProgress{
+				PageID: page.ID, PageVersion: page.Version, Changed: true,
+				OldOutLinks: oldLinks, NewOutLinks: page.OutLinks,
+			})
+		}),
+	)
+	err = runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 	if err != nil {
 		page.Version = originalVersion
 		page.ContributionVersion = originalContributionVersion
@@ -642,7 +768,12 @@ func (r *wikiPageRepository) ReconcileWikiPageProgressInLink(
 	tenantID uint64,
 	kbID, sourceID, sourceSlug, targetID, targetSlug string,
 ) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	// 只有 wiki_pages 参与，因此整段都在知识面事务内完成。
+	data, err := dbForTenant(ctx, r.router, r.db, tenantID)
+	if err != nil {
+		return err
+	}
+	return data.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		ids := []string{sourceID}
 		if targetID != sourceID {
 			ids = append(ids, targetID)
@@ -706,16 +837,19 @@ func (r *wikiPageRepository) ReconcileWikiPageProgressInLink(
 func (r *taskPendingOpsRepository) LoadWikiPageReceipt(
 	ctx context.Context, claim types.WikiProgressClaim, slug string,
 ) (receipt types.WikiIngestPageProgress, err error) {
-	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		_, pages, err := lockWikiPageProgress(tx, types.WikiPageProgressCommit{
-			Claims: []types.WikiProgressClaim{claim}, Slug: slug,
-		})
-		if err != nil {
-			return err
-		}
+	lock, err := newWikiPageLock(types.WikiPageProgressCommit{
+		Claims: []types.WikiProgressClaim{claim}, Slug: slug,
+	})
+	if err != nil {
+		return receipt, err
+	}
+	steps := lock.pageSteps(slug, func(
+		_ *gorm.DB, _ []types.WikiProgressClaim, pages []types.WikiIngestPageProgress,
+	) error {
 		receipt = pages[0]
 		return nil
 	})
+	err = runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 	return receipt, err
 }
 
@@ -723,29 +857,34 @@ func (r *taskPendingOpsRepository) CompleteWikiPageNoop(
 	ctx context.Context,
 	commit types.WikiPageProgressCommit,
 ) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		claims, pages, err := lockWikiPageProgress(tx, commit)
-		if err != nil {
-			return err
-		}
+	lock, err := newWikiPageLock(commit)
+	if err != nil {
+		return err
+	}
+	steps := lock.pageSteps(commit.Slug, func(
+		control *gorm.DB, claims []types.WikiProgressClaim, pages []types.WikiIngestPageProgress,
+	) error {
 		for _, page := range pages {
 			if page.Applied {
 				return types.ErrWikiProgressAlreadyApplied
 			}
 		}
-		return markWikiPagesApplied(tx, claims, commit.Slug, types.WikiIngestPageProgress{EffectsDone: true})
+		return markWikiPagesApplied(control, claims, commit.Slug, types.WikiIngestPageProgress{EffectsDone: true})
 	})
+	return runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 }
 
 func (r *taskPendingOpsRepository) FinishWikiPageEffects(
 	ctx context.Context,
 	commit types.WikiPageProgressCommit,
 ) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		claims, pages, err := lockWikiPageProgress(tx, commit)
-		if err != nil {
-			return err
-		}
+	lock, err := newWikiPageLock(commit)
+	if err != nil {
+		return err
+	}
+	steps := lock.pageSteps(commit.Slug, func(
+		control *gorm.DB, claims []types.WikiProgressClaim, pages []types.WikiIngestPageProgress,
+	) error {
 		for _, page := range pages {
 			if !page.Applied {
 				return types.ErrWikiProgressIncomplete
@@ -755,10 +894,11 @@ func (r *taskPendingOpsRepository) FinishWikiPageEffects(
 		for _, claim := range claims {
 			ids = append(ids, claim.PendingOpID)
 		}
-		return tx.Model(&types.WikiIngestPageProgress{}).
+		return control.Model(&types.WikiIngestPageProgress{}).
 			Where("pending_op_id IN ? AND slug = ?", ids, commit.Slug).
 			Updates(map[string]interface{}{"effects_done": true, "updated_at": time.Now().UTC()}).Error
 	})
+	return runPlaneSteps(ctx, r.router, r.db, lock.tenantID(), steps...)
 }
 
 func (r *taskPendingOpsRepository) ReleaseWikiIngestClaims(
@@ -861,50 +1001,79 @@ func (r *taskPendingOpsRepository) FailWikiIngestClaim(
 	return r.settleWikiClaim(ctx, claim, claim.Op == wikiProgressIngestOp, true, reason, fallback)
 }
 
+// settleWikiClaim 消费队列行并在需要时释放文档的子任务计数。
+//
+// 队列行、计划、回执和结果都在控制面，计数在知识面。共享租户仍然只有一个事务；
+// 独立租户先在控制面完成结算（结果、队列删除），再在知识面释放计数，因此释放失败
+// 只会留下一个停在 finalizing 的文档，而不会重复释放新一轮的计数。
+//
+// 控制面先提交是有意为之：反过来（先释放计数再结算）一旦结算失败，就会把新一轮解析
+// 的计数提前扣掉，造成的损失无法自动修复。停在 finalizing 的文档由 housekeeping
+// Sweep A 兜底——它把长时间停在 pending/processing/finalizing 的行置为失败并写明
+// 停滞位置，不会永久卡住。
 func (r *taskPendingOpsRepository) settleWikiClaim(
 	ctx context.Context, claim types.WikiProgressClaim, finalize, discard bool, reason string,
 	fallback *types.WikiIngestPlanState,
 ) (bool, error) {
+	if _, err := orderedWikiClaims([]types.WikiProgressClaim{claim}); err != nil {
+		return false, err
+	}
 	settled := false
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err := orderedWikiClaims([]types.WikiProgressClaim{claim}); err != nil {
-			return err
-		}
+	shouldFinalize := false
+	// fenceAttempt is the source attempt observed under the control-plane
+	// fence; the data step declines to drain a counter a newer one stamped.
+	fenceAttempt := 0
+	steps := make([]planeStep, 0, 4)
+	if finalize {
+		steps = append(steps,
+			controlStep(func(control *gorm.DB) error {
+				return lockWikiSourceAttempts(control, []types.WikiProgressClaim{claim})
+			}),
+			dataStep(func(data *gorm.DB) error {
+				// 与页面提交保持“源代次 → 文档 → 队列”锁序。
+				var owner struct{ ID string }
+				err := wikiProgressRowLock(
+					data.Unscoped().Model(&types.Knowledge{}).Select("id").
+						Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?",
+							claim.KnowledgeID, claim.TenantID, claim.KnowledgeBaseID),
+					"UPDATE",
+				).Take(&owner).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+				return nil
+			}),
+		)
+	}
+	steps = append(steps, controlStep(func(control *gorm.DB) error {
 		if finalize {
-			if err := lockWikiSourceAttempts(tx, []types.WikiProgressClaim{claim}); err != nil {
-				return err
-			}
-			// 与页面提交保持“源代次 → 文档 → 队列”锁序。
-			var owner struct{ ID string }
-			err := wikiProgressRowLock(
-				tx.Unscoped().Model(&types.Knowledge{}).Select("id").
-					Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?",
-						claim.KnowledgeID, claim.TenantID, claim.KnowledgeBaseID),
-				"UPDATE",
-			).Take(&owner).Error
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			// 独立租户的前一个控制面步骤已经提交，这里必须重新取得源代次屏障，
+			// 否则两个步骤之间落地的新解析可以放行一次过期的结算。
+			if err := lockWikiSourceAttempts(control, []types.WikiProgressClaim{claim}); err != nil {
 				return err
 			}
 		}
-		row, err := lockWikiClaim(tx, claim)
+		row, err := lockWikiClaim(control, claim)
 		if err != nil {
 			if errors.Is(err, types.ErrWikiProgressClaimLost) {
 				return nil
 			}
 			return err
 		}
-		shouldFinalize := finalize
+		localFinalize := finalize
 		if finalize {
-			if _, err := wikiSourceAttemptSnapshot(tx, claim, false); err != nil {
+			current, err := wikiSourceAttemptSnapshot(control, claim, false)
+			fenceAttempt = current
+			if err != nil {
 				if !errors.Is(err, types.ErrWikiProgressOwnerGone) {
 					return err
 				}
 				// 事务外的代次检查之后仍可能开始重建；只清旧任务，不能释放新一轮计数。
-				shouldFinalize = false
+				localFinalize = false
 			}
 		}
-		if !discard || (reason != "" && (!finalize || shouldFinalize)) {
-			state, err := readWikiPlanTx(tx, claim)
+		if !discard || (reason != "" && (!finalize || localFinalize)) {
+			state, err := readWikiPlanTx(control, claim)
 			if err != nil {
 				return err
 			}
@@ -914,8 +1083,8 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 			if reason != "" && state.Plan == nil && fallback != nil {
 				state = fallback
 			}
-			if shouldFinalize || reason != "" {
-				if err := saveWikiOutcome(tx, claim, row, state, reason); err != nil {
+			if localFinalize || reason != "" {
+				if err := saveWikiOutcome(control, claim, row, state, reason); err != nil {
 					return err
 				}
 			}
@@ -925,23 +1094,35 @@ func (r *taskPendingOpsRepository) settleWikiClaim(
 				}
 			}
 		}
-		if shouldFinalize {
-			// scope 条件随查询传入现有结算助手，避免仅凭全局文档 ID 跨归属扣计数。
-			// 两条 UPDATE 各自复制语句，保留归属限制，避免扣减条件污染状态晋升。
-			scoped := tx.Where("tenant_id = ? AND knowledge_base_id = ?", claim.TenantID, claim.KnowledgeBaseID).
-				Session(&gorm.Session{})
-			if _, err := finalizeSubtask(scoped, claim.KnowledgeID); err != nil {
-				return err
-			}
-		}
-		result := tx.Where("id = ? AND claim_epoch = ?", claim.PendingOpID, claim.Epoch).Delete(&types.TaskPendingOp{})
+		shouldFinalize = localFinalize
+		result := control.Where("id = ? AND claim_epoch = ?", claim.PendingOpID, claim.Epoch).
+			Delete(&types.TaskPendingOp{})
 		if result.Error != nil {
 			return result.Error
 		}
 		settled = result.RowsAffected == 1
 		return nil
-	})
-	if err != nil {
+	}))
+	steps = append(steps, dataStep(func(data *gorm.DB) error {
+		if !shouldFinalize {
+			return nil
+		}
+		// 独立租户的控制面步骤已先提交：两步之间落地并盖章的新解析拥有计数，
+		// 过期的结算不能扣减它。共享租户同一事务内持锁，这里不会命中。
+		if err := fenceParseAttempt(data, claim.KnowledgeID, fenceAttempt); err != nil {
+			if errors.Is(err, errSkipParseOwner) {
+				return nil
+			}
+			return err
+		}
+		// scope 条件随查询传入现有结算助手，避免仅凭全局文档 ID 跨归属扣计数。
+		// 两条 UPDATE 各自复制语句，保留归属限制，避免扣减条件污染状态晋升。
+		scoped := data.Where("tenant_id = ? AND knowledge_base_id = ?", claim.TenantID, claim.KnowledgeBaseID).
+			Session(&gorm.Session{})
+		_, err := finalizeSubtask(scoped, claim.KnowledgeID)
+		return err
+	}))
+	if err := runPlaneSteps(ctx, r.router, r.db, claim.TenantID, steps...); err != nil {
 		return false, err
 	}
 	return settled, nil

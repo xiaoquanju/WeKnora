@@ -10,6 +10,7 @@ export default {
     count: 'Number of documents (1–100)',
     batchLimit: 'Batch limit',
     totalCount: '{count} documents',
+    unavailableTenants: 'Workspace databases unreachable, their documents are not shown: {ids}',
     batchStart: 'Start Wiki batch',
     confirmBatchScoped: 'Schedule up to {count} eligible waiting documents matching “{search}”, oldest first?',
     confirmBatchAll: 'Schedule up to {count} eligible waiting documents across all workspaces, oldest first?',

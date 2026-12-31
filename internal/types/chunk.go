@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/dataplaneid"
 	"gorm.io/gorm"
 )
 
@@ -215,6 +216,23 @@ type ChunkRevision struct {
 	EditSource      string    `json:"edit_source" gorm:"type:varchar(16)" extensions:"x-agent"`
 	EditedAt        time.Time `json:"edited_at" extensions:"x-agent"`
 	CreatedAt       time.Time `json:"created_at"`
+}
+
+// BeforeCreate assigns a tenant-routable ID when the caller left it empty, so
+// every chunk row can be routed back to its data plane by ID alone.
+func (c *Chunk) BeforeCreate(*gorm.DB) error {
+	if c.ID == "" {
+		c.ID = dataplaneid.NewChunkID(c.TenantID)
+	}
+	return nil
+}
+
+// BeforeCreate assigns a tenant-routable ID for the revision row.
+func (r *ChunkRevision) BeforeCreate(*gorm.DB) error {
+	if r.ID == "" {
+		r.ID = dataplaneid.NewChunkID(r.TenantID)
+	}
+	return nil
 }
 
 // EmbeddingContent returns the chunk content with ContextHeader prepended

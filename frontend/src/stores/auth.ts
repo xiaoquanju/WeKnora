@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { UserInfo, TenantInfo, KnowledgeBaseInfo } from '@/api/auth'
+import type { UserInfo, TenantInfo, KnowledgeBaseInfo, KnowledgeDataPlaneMode } from '@/api/auth'
 import { userInfoFromApi } from '@/api/auth'
 import type { TenantInfo as TenantInfoFromAPI } from '@/api/tenant'
 import i18n from '@/i18n'
@@ -48,7 +48,12 @@ export const useAuthStore = defineStore('auth', () => {
   // along with their role in each. Populated from /auth/login response.
   // v1 deployments will typically have length 1; the field is wired now
   // so PR 3 can render a tenant-switcher UI without a store migration.
-  const memberships = ref<Array<{ tenant_id: number; tenant_name?: string; role: string }>>([])
+  const memberships = ref<Array<{
+    tenant_id: number
+    tenant_name?: string
+    role: string
+    knowledge_data_plane_mode?: KnowledgeDataPlaneMode
+  }>>([])
   const isLiteMode = ref(false)
   // pendingInvitationCount is the number of pending tenant invitations
   // addressed to the current user. Renders as a badge next to the
@@ -77,6 +82,18 @@ export const useAuthStore = defineStore('auth', () => {
 
   const currentTenantId = computed(() => {
     return tenant.value?.id || ''
+  })
+
+  // currentDataPlaneMode is the storage mode of the active workspace (same
+  // active-tenant rule as currentTenantRole). Workspace-specific settings such
+  // as data isolation must follow it, not the home tenant's mode.
+  const currentDataPlaneMode = computed<KnowledgeDataPlaneMode | undefined>(() => {
+    const tid = effectiveTenantId.value
+    if (!tid) return undefined
+    const fromMembership = memberships.value.find((m) => Number(m.tenant_id) === tid)
+    if (fromMembership?.knowledge_data_plane_mode) return fromMembership.knowledge_data_plane_mode
+    if (tenant.value && Number(tenant.value.id) === tid) return tenant.value.knowledge_data_plane_mode
+    return undefined
   })
 
   // currentTenantName resolves the active tenant's display name across the
@@ -394,6 +411,7 @@ export const useAuthStore = defineStore('auth', () => {
         business: tenantSnapshot.business,
         storage_quota: tenantSnapshot.storage_quota,
         storage_used: tenantSnapshot.storage_used,
+        knowledge_data_plane_mode: tenantSnapshot.knowledge_data_plane_mode,
         created_at: tenantSnapshot.created_at || new Date().toISOString(),
         updated_at: tenantSnapshot.updated_at || new Date().toISOString(),
       })
@@ -592,6 +610,7 @@ export const useAuthStore = defineStore('auth', () => {
     selectedTenantName,
     allTenants,
     memberships,
+    currentDataPlaneMode,
     pendingInvitationCount,
     canCreateTenant,
     autoAcceptInvitation,

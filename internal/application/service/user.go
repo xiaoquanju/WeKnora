@@ -145,6 +145,13 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 	if req.Username == "" || req.Email == "" || req.Password == "" {
 		return nil, errors.New("username, email and password are required")
 	}
+	// Empty or unknown values fall back to shared so legacy callers keep the
+	// historical behaviour; an explicit "dedicated" choice is honoured even
+	// though the PostgreSQL connection is configured later from settings.
+	dataPlaneMode := req.KnowledgeDataPlaneMode.Normalize()
+	if req.KnowledgeDataPlaneMode != "" && !req.KnowledgeDataPlaneMode.IsValid() {
+		return nil, fmt.Errorf("invalid knowledge data plane mode %q", req.KnowledgeDataPlaneMode)
+	}
 
 	// Check if user already exists
 	existingUser, _ := s.userRepo.GetUserByEmail(ctx, req.Email)
@@ -177,9 +184,10 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 		// Note: RetrieverEngines is left empty - system will use defaults
 		// from RETRIEVE_DRIVER env.
 		tenant := &types.Tenant{
-			Name:        fmt.Sprintf("%s's Workspace", secutils.SanitizeForLog(req.Username)),
-			Description: "Default workspace",
-			Status:      "active",
+			Name:                   fmt.Sprintf("%s's Workspace", secutils.SanitizeForLog(req.Username)),
+			Description:            "Default workspace",
+			Status:                 "active",
+			KnowledgeDataPlaneMode: dataPlaneMode,
 		}
 
 		createdTenant, err = s.tenantService.CreateTenant(ctx, tenant)
@@ -425,10 +433,11 @@ func (s *userService) buildMembershipsForUser(
 			continue
 		}
 		name := ""
+		var mode types.KnowledgeDataPlaneMode
 		if activeTenant != nil && m.TenantID == activeTenant.ID {
-			name = activeTenant.Name
+			name, mode = activeTenant.Name, activeTenant.KnowledgeDataPlaneMode
 		} else if t, ok := tenantByID[m.TenantID]; ok && t != nil {
-			name = t.Name
+			name, mode = t.Name, t.KnowledgeDataPlaneMode
 		}
 		// Drop memberships whose tenant row is gone (deleted tenant or
 		// stale tenant_members left over from before cascade delete).
@@ -436,9 +445,10 @@ func (s *userService) buildMembershipsForUser(
 			continue
 		}
 		out = append(out, types.Membership{
-			TenantID:   m.TenantID,
-			TenantName: name,
-			Role:       m.Role,
+			TenantID:               m.TenantID,
+			TenantName:             name,
+			Role:                   m.Role,
+			KnowledgeDataPlaneMode: mode.Normalize(),
 		})
 	}
 	return out

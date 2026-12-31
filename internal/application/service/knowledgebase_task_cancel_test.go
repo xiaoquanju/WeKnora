@@ -169,6 +169,47 @@ func TestDeleteKnowledgeBaseCancelsQueuedTasksBestEffort(t *testing.T) {
 	}
 }
 
+type recordingKBLedgerRepo struct {
+	recordingKBPendingRepo
+	ledgerTenants []uint64
+}
+
+func (r *recordingKBLedgerRepo) DeleteWikiIngestResults(context.Context, uint64, []string) error {
+	return nil
+}
+
+func (r *recordingKBLedgerRepo) DeleteWikiIngestResultsByKnowledgeBase(
+	_ context.Context, tenantID uint64, _ string,
+) error {
+	r.ledgerTenants = append(r.ledgerTenants, tenantID)
+	return nil
+}
+
+// TestDeleteKnowledgeBaseUsesOwnerTenant pins that a KB deleted by a caller
+// whose context tenant is not the owner (a shared KB) still scrubs the owner's
+// ledger and hands the owner tenant to the async cleanup.
+func TestDeleteKnowledgeBaseUsesOwnerTenant(t *testing.T) {
+	const kbID = "kb-owned-elsewhere"
+	kbRepo := &kbDeleteKBRepo{fakeKBRepo: *newFakeKBRepo()}
+	kbRepo.rows[kbID] = &types.KnowledgeBase{ID: kbID, TenantID: 7, Name: "shared"}
+	ledger := &recordingKBLedgerRepo{}
+	enqueuer := &recordingKBDeleteEnqueuer{}
+	svc := &knowledgeBaseService{
+		repo:            kbRepo,
+		asynqClient:     enqueuer,
+		taskInspector:   &recordingKBTaskInspector{repo: kbRepo},
+		taskPendingRepo: ledger,
+	}
+
+	require.NoError(t, svc.DeleteKnowledgeBase(ctxWithTenantStorage(1, "local"), kbID))
+
+	assert.Equal(t, []uint64{7}, ledger.ledgerTenants)
+	require.NotNil(t, enqueuer.task)
+	var payload types.KBDeletePayload
+	require.NoError(t, json.Unmarshal(enqueuer.task.Payload(), &payload))
+	assert.EqualValues(t, 7, payload.TenantID)
+}
+
 type emptyKBKnowledgeRepo struct {
 	interfaces.KnowledgeRepository
 }
