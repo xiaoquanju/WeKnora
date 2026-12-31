@@ -355,6 +355,17 @@ func TestBM25PrerequisitesCheck(t *testing.T) {
 		{name: "pg_textsearch configured", p: bm25Prerequisites{TextSearchInstalled: true, TextSearchConfigured: true}},
 		{name: "index already exists", p: bm25Prerequisites{IndexExists: true}},
 		{
+			// The migration skips pg_search once pg_textsearch is installed,
+			// so the missing config must not be hidden by an available package.
+			name:    "pg_textsearch without config, pg_search package present",
+			p:       bm25Prerequisites{PGSearchAvailable: true, TextSearchInstalled: true},
+			wantErr: "public.weknora_bm25",
+		},
+		{
+			name: "pg_textsearch configured, pg_search package present",
+			p:    bm25Prerequisites{PGSearchAvailable: true, TextSearchInstalled: true, TextSearchConfigured: true},
+		},
+		{
 			name:    "pg_textsearch without config",
 			p:       bm25Prerequisites{TextSearchInstalled: true},
 			wantErr: "public.weknora_bm25",

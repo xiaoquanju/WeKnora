@@ -151,14 +151,18 @@ type bm25Prerequisites struct {
 // check mirrors the branches of migrations/dataplane/000002_retriever.up.sql.
 // The migration only warns when it cannot build the BM25 index, and a data
 // plane migration cannot be re-run, so the gap must be caught before it runs.
+//
+// An installed pg_textsearch is the DBA's explicit choice and wins over a
+// pg_search package that merely exists on the server: both register the bm25
+// access method, so creating pg_search next to it would fail the migration.
 func (p bm25Prerequisites) check() error {
 	switch {
-	case p.IndexExists, p.PGSearchAvailable:
+	case p.IndexExists:
 		return nil
 	case p.TextSearchInstalled && !p.TextSearchConfigured:
 		return errors.New("pg_textsearch is installed but text search configuration " +
 			"public.weknora_bm25 is missing; create it before binding the data plane")
-	case p.TextSearchInstalled:
+	case p.TextSearchInstalled, p.PGSearchAvailable:
 		return nil
 	default:
 		return errors.New("no BM25 extension: the data plane needs pg_search available, " +

@@ -10,10 +10,13 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- for data planes, so the branch must be chosen before the CREATE EXTENSION.
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search') THEN
-        CREATE EXTENSION IF NOT EXISTS pg_search;
-    ELSIF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch') THEN
+    -- An installed pg_textsearch is the DBA's choice. It must win over a pg_search
+    -- package that merely exists on the server: both register the bm25 access
+    -- method, so CREATE EXTENSION pg_search would fail next to it.
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch') THEN
         RAISE NOTICE '[DataPlane 000002] pg_textsearch dialect detected; skipping pg_search extension';
+    ELSIF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search') THEN
+        CREATE EXTENSION IF NOT EXISTS pg_search;
     ELSE
         RAISE WARNING '[DataPlane 000002] no BM25 extension available; BM25 index will be skipped';
     END IF;
