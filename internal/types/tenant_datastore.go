@@ -80,10 +80,14 @@ type TenantDataStore struct {
 	ConnectionConfig ConnectionConfig      `json:"connection_config" gorm:"type:json"`
 	Capabilities     DataPlaneCapabilities `json:"capabilities" gorm:"type:json"`
 	LastCheckedAt    *time.Time            `json:"last_checked_at,omitempty"`
-	CreatedBy        string                `json:"created_by,omitempty" gorm:"type:varchar(36)"`
-	UpdatedBy        string                `json:"updated_by,omitempty" gorm:"type:varchar(36)"`
-	CreatedAt        time.Time             `json:"created_at"`
-	UpdatedAt        time.Time             `json:"updated_at"`
+	// UpgradeLeaseOwner / UpgradeLeaseUntil are the background upgrade claim:
+	// a replica owns the plane's upgrade until the lease expires.
+	UpgradeLeaseOwner *string    `json:"-" gorm:"type:varchar(36)"`
+	UpgradeLeaseUntil *time.Time `json:"-"`
+	CreatedBy         string     `json:"created_by,omitempty" gorm:"type:varchar(36)"`
+	UpdatedBy         string     `json:"updated_by,omitempty" gorm:"type:varchar(36)"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // TableName returns the table name for TenantDataStore.

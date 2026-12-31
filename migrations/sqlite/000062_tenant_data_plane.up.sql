@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS tenant_data_stores (
     connection_config TEXT,
     capabilities      TEXT,
     last_checked_at   DATETIME,
+    upgrade_lease_owner VARCHAR(36),
+    upgrade_lease_until DATETIME,
     created_by        VARCHAR(36),
     updated_by        VARCHAR(36),
     created_at        DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,

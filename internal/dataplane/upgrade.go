@@ -2,7 +2,6 @@ package dataplane
 
 import (
 	"context"
-	"database/sql/driver"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -10,15 +9,15 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 // defaultUpgradeConcurrency is how many planes one replica migrates at once.
 // Each plane is a separate database, usually on a separate server, so the
 // work is network-bound and parallelizes well. The bound exists because
-// several workspaces may share one user-provided PostgreSQL instance, and
-// because each in-flight upgrade pins one control-plane connection for its
-// claim (see claimUpgrade). Override with DATA_PLANE_UPGRADE_CONCURRENCY.
+// several workspaces may share one user-provided PostgreSQL instance.
+// Override with DATA_PLANE_UPGRADE_CONCURRENCY.
 const defaultUpgradeConcurrency = 32
 
 func upgradeConcurrency() int {
@@ -207,44 +206,51 @@ func (m *Manager) upgradeClaimed(ctx context.Context, tenantID uint64) {
 }
 
 // claimUpgrade is swapped in tests.
-var claimUpgrade = claimUpgradeOnControlPlane
+var claimUpgrade = claimUpgradeLease
 
-const (
-	upgradeClaimSQL   = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))"
-	upgradeReleaseSQL = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
-)
+// defaultUpgradeLease is how long a claim stays valid. It only has to outlive
+// a normal upgrade: a replica that dies mid-upgrade frees the plane when its
+// lease expires, and an upgrade that runs past its lease is still safe because
+// golang-migrate's own lock on the plane serializes a second migrator. Override
+// with DATA_PLANE_UPGRADE_LEASE_MIN.
+const defaultUpgradeLease = 30 * time.Minute
 
-// claimUpgradeOnControlPlane takes a per-tenant session advisory lock on the
-// control-plane database, which every replica shares. It never waits: a held
-// lock means another replica is upgrading that plane. The lock lives on one
-// pinned connection, so a replica that dies mid-upgrade releases it with its
-// connection. SQLite control planes run a single process and always claim.
-func claimUpgradeOnControlPlane(
+// claimUpgradeLease claims a plane by writing a lease on its control-plane
+// row, which every replica shares. It never waits: a live lease means another
+// replica is upgrading that plane. The claim is one UPDATE and holds no
+// connection afterwards, so in-flight upgrades never compete with requests
+// for the control-plane pool. Release clears the lease only if it is still
+// this claim's, so a late release never frees a lease another replica took
+// after this one expired.
+func claimUpgradeLease(
 	ctx context.Context, control *gorm.DB, tenantID uint64,
 ) (release func(), claimed bool, err error) {
-	if control.Dialector.Name() != "postgres" {
-		return func() {}, true, nil
+	owner := uuid.NewString()
+	now := time.Now().UTC()
+	until := now.Add(envDurationMinutes("DATA_PLANE_UPGRADE_LEASE_MIN", defaultUpgradeLease))
+	res := control.WithContext(ctx).Model(&types.TenantDataStore{}).
+		Where("tenant_id = ? AND status = ?", tenantID, types.DataStoreActive).
+		Where("upgrade_lease_until IS NULL OR upgrade_lease_until < ?", now).
+		UpdateColumns(map[string]interface{}{
+			"upgrade_lease_owner": owner,
+			"upgrade_lease_until": until,
+		})
+	if res.Error != nil {
+		return nil, false, res.Error
 	}
-	sqlDB, err := control.DB()
-	if err != nil {
-		return nil, false, err
-	}
-	conn, err := sqlDB.Conn(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	key := fmt.Sprintf("weknora.dataplane.upgrade:%d", tenantID)
-	if err := conn.QueryRowContext(ctx, upgradeClaimSQL, key).Scan(&claimed); err != nil || !claimed {
-		_ = conn.Close()
-		return nil, false, err
+	if res.RowsAffected == 0 {
+		return nil, false, nil
 	}
 	return func() {
-		if _, err := conn.ExecContext(context.WithoutCancel(ctx), upgradeReleaseSQL, key); err != nil {
-			// Never hand a connection that may still hold the lock back to the
-			// pool: discard it so the server drops the session and the lock.
-			logger.Warnf(ctx, "dataplane: release upgrade claim of tenant %d: %v", tenantID, err)
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		releaseCtx := context.WithoutCancel(ctx)
+		if err := control.WithContext(releaseCtx).Model(&types.TenantDataStore{}).
+			Where("tenant_id = ? AND upgrade_lease_owner = ?", tenantID, owner).
+			UpdateColumns(map[string]interface{}{
+				"upgrade_lease_owner": nil,
+				"upgrade_lease_until": nil,
+			}).Error; err != nil {
+			// The lease expires on its own; the next sweep picks the plane up then.
+			logger.Warnf(releaseCtx, "dataplane: release upgrade claim of tenant %d: %v", tenantID, err)
 		}
-		_ = conn.Close()
 	}, true, nil
 }

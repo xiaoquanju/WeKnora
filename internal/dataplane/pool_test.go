@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,4 +262,51 @@ type countingStoreCatalog struct {
 func (c *countingStoreCatalog) Store(ctx context.Context, tenantID uint64) (*types.TenantDataStore, error) {
 	c.storeCalls++
 	return c.fakeCatalog.Store(ctx, tenantID)
+}
+
+// A failed dial is remembered for failTTL: an unreachable database costs one
+// connect attempt per window, not one per request. Expiry, another DSN and an
+// invalidation each dial again, and a successful dial forgets the failure.
+func TestPoolCacheRemembersFailedDial(t *testing.T) {
+	var opens atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	dialErr := errors.New("connection refused")
+	cache := newPoolCache(func(string) (*gorm.DB, error) {
+		opens.Add(1)
+		if fail.Load() {
+			return nil, dialErr
+		}
+		return testDB(t), nil
+	}, nil)
+	t.Cleanup(cache.close)
+	now := time.Now()
+	cache.now = func() time.Time { return now }
+	cache.failTTL = 5 * time.Second
+
+	_, err := cache.get(1, "dsn")
+	require.ErrorIs(t, err, dialErr)
+	_, err = cache.get(1, "dsn")
+	require.ErrorIs(t, err, dialErr)
+	require.Equal(t, int32(1), opens.Load(), "the second request reuses the remembered failure")
+
+	_, err = cache.get(1, "other-dsn")
+	require.ErrorIs(t, err, dialErr)
+	require.Equal(t, int32(2), opens.Load(), "another DSN dials again")
+
+	cache.invalidate(1)
+	_, err = cache.get(1, "dsn")
+	require.ErrorIs(t, err, dialErr)
+	require.Equal(t, int32(3), opens.Load(), "an invalidation dials again")
+
+	_, err = cache.get(2, "dsn")
+	require.ErrorIs(t, err, dialErr)
+	require.Equal(t, int32(4), opens.Load(), "failures are per tenant")
+
+	now = now.Add(6 * time.Second)
+	fail.Store(false)
+	db, err := cache.get(1, "dsn")
+	require.NoError(t, err)
+	require.NotNil(t, db)
+	require.Equal(t, int32(5), opens.Load(), "an expired failure dials again")
 }

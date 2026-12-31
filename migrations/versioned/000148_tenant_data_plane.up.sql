@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS tenant_data_stores (
     connection_config JSONB,
     capabilities      JSONB,
     last_checked_at   TIMESTAMPTZ,
+    -- Background upgrade claim: the replica that owns the upgrade until then.
+    upgrade_lease_owner VARCHAR(36),
+    upgrade_lease_until TIMESTAMPTZ,
     created_by        VARCHAR(36),
     updated_by        VARCHAR(36),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),

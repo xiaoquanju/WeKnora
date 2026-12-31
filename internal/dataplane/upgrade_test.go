@@ -112,46 +112,54 @@ func TestUpgradeConcurrencyFromEnv(t *testing.T) {
 	require.Equal(t, defaultUpgradeConcurrency, upgradeConcurrency())
 }
 
-// TestClaimUpgradeOnControlPlane checks the cross-replica claim on a real
-// PostgreSQL: one holder per tenant, independent tenants, release on return.
-// Opt-in: set WEKNORA_DATAPLANE_TEST_PG_URL (any PostgreSQL database).
-func TestClaimUpgradeOnControlPlane(t *testing.T) {
-	dsn := os.Getenv("WEKNORA_DATAPLANE_TEST_PG_URL")
-	if dsn == "" {
-		t.Skip("WEKNORA_DATAPLANE_TEST_PG_URL is not set")
-	}
-	open := func() *gorm.DB {
-		db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-		require.NoError(t, err)
-		sqlDB, err := db.DB()
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = sqlDB.Close() })
-		return db
-	}
-	replicaA, replicaB := open(), open()
+// TestClaimUpgradeLease pins the cross-replica claim: one holder per plane,
+// planes are independent, only active planes are claimed, a release frees the
+// plane, an expired lease can be taken over, and a stale release does not free
+// the lease of the replica that took over.
+func TestClaimUpgradeLease(t *testing.T) {
+	_, _, control := setupBarrierTest(t)
 	ctx := context.Background()
+	for _, s := range []types.TenantDataStore{
+		{TenantID: 42, Status: types.DataStoreActive},
+		{TenantID: 43, Status: types.DataStoreActive},
+		{TenantID: 44, Status: types.DataStoreDisabled},
+	} {
+		require.NoError(t, control.Create(&s).Error)
+	}
 
-	releaseA, ok, err := claimUpgradeOnControlPlane(ctx, replicaA, 42)
+	releaseA, ok, err := claimUpgradeLease(ctx, control, 42)
 	require.NoError(t, err)
 	require.True(t, ok)
-
-	_, ok, err = claimUpgradeOnControlPlane(ctx, replicaB, 42)
+	_, ok, err = claimUpgradeLease(ctx, control, 42)
 	require.NoError(t, err)
 	require.False(t, ok, "another replica holds tenant 42")
-	_, ok, err = claimUpgradeOnControlPlane(ctx, replicaA, 42)
-	require.NoError(t, err)
-	require.False(t, ok, "the claim is per connection, not per process")
 
-	releaseOther, ok, err := claimUpgradeOnControlPlane(ctx, replicaB, 43)
+	releaseOther, ok, err := claimUpgradeLease(ctx, control, 43)
 	require.NoError(t, err)
 	require.True(t, ok, "tenants are claimed independently")
 	releaseOther()
 
+	_, ok, err = claimUpgradeLease(ctx, control, 44)
+	require.NoError(t, err)
+	require.False(t, ok, "disabled planes are not upgraded")
+
 	releaseA()
-	releaseB, ok, err := claimUpgradeOnControlPlane(ctx, replicaB, 42)
+	releaseB, ok, err := claimUpgradeLease(ctx, control, 42)
 	require.NoError(t, err)
 	require.True(t, ok, "released claims can be taken again")
+
+	// B's lease expires (its replica died); C takes over, then B's late
+	// release must leave C's lease in place.
+	require.NoError(t, control.Model(&types.TenantDataStore{}).Where("tenant_id = ?", 42).
+		UpdateColumn("upgrade_lease_until", time.Now().UTC().Add(-time.Minute)).Error)
+	releaseC, ok, err := claimUpgradeLease(ctx, control, 42)
+	require.NoError(t, err)
+	require.True(t, ok, "an expired lease can be taken over")
 	releaseB()
+	_, ok, err = claimUpgradeLease(ctx, control, 42)
+	require.NoError(t, err)
+	require.False(t, ok, "a stale release must not free the new holder's lease")
+	releaseC()
 }
 
 // TestUpgradeAllSplitsPlanesAcrossReplicas runs two replicas' UpgradeAll at

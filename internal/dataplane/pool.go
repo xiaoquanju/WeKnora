@@ -120,7 +120,25 @@ type poolCache struct {
 	// reads the catalog, and neither a cached routing decision nor a dialled
 	// pool is installed once the tenant's generation has moved on.
 	generations map[uint64]uint64
+	// failures remembers the last failed dial per tenant for failTTL, so an
+	// unreachable database costs one connect timeout per window instead of
+	// one per request. A new generation (Router.Invalidate) or another DSN
+	// ignores the entry.
+	failures map[uint64]dialFailure
+	failTTL  time.Duration
 }
+
+// dialFailure is one remembered failed dial.
+type dialFailure struct {
+	dsn        string
+	generation uint64
+	at         time.Time
+	err        error
+}
+
+// defaultDialFailureTTL is how long a failed dial is remembered. Override with
+// DATA_PLANE_DIAL_FAILURE_TTL_SEC; 0 keeps the default.
+const defaultDialFailureTTL = 5 * time.Second
 
 func newPoolCache(open func(string) (*gorm.DB, error), onEvict func(uint64)) *poolCache {
 	return &poolCache{
@@ -133,6 +151,8 @@ func newPoolCache(open func(string) (*gorm.DB, error), onEvict func(uint64)) *po
 		onEvict:     onEvict,
 		grace:       poolLimitsFromEnv().retireGrace(),
 		retiring:    make(map[*gorm.DB]*time.Timer),
+		failures:    make(map[uint64]dialFailure),
+		failTTL:     envDurationSeconds("DATA_PLANE_DIAL_FAILURE_TTL_SEC", defaultDialFailureTTL),
 		generations: make(map[uint64]uint64),
 	}
 }
@@ -174,10 +194,13 @@ func openPostgresGORM(dsn string) (*gorm.DB, error) {
 		NowFunc: func() time.Time { return time.Now().UTC() },
 	})
 	if err != nil {
+		// gorm returns the ping error without closing the pool it was given.
+		_ = conn.Close()
 		return nil, fmt.Errorf("open dedicated knowledge data plane: %w", err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("dedicated data plane handle: %w", err)
 	}
 	limits := poolLimitsFromEnv()
@@ -289,16 +312,44 @@ func (c *poolCache) getAt(tenantID uint64, dsn string, generation uint64) (*gorm
 		if db != nil {
 			return db, nil
 		}
-		db, err := c.open(dsn)
-		if err != nil {
+		if err := c.recentFailure(tenantID, dsn, generation); err != nil {
 			return nil, err
 		}
+		db, err := c.open(dsn)
+		if err != nil {
+			c.rememberFailure(tenantID, dsn, generation, err)
+			return nil, err
+		}
+		c.rememberFailure(tenantID, dsn, generation, nil)
 		return c.install(tenantID, dsn, db, generation)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return v.(*gorm.DB), nil
+}
+
+// recentFailure returns the error of a dial that failed within failTTL for the
+// same DSN and generation.
+func (c *poolCache) recentFailure(tenantID uint64, dsn string, generation uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f, ok := c.failures[tenantID]
+	if !ok || f.dsn != dsn || f.generation != generation || c.now().Sub(f.at) >= c.failTTL {
+		return nil
+	}
+	return f.err
+}
+
+// rememberFailure records a failed dial; a nil err (a successful dial) forgets it.
+func (c *poolCache) rememberFailure(tenantID uint64, dsn string, generation uint64, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		delete(c.failures, tenantID)
+		return
+	}
+	c.failures[tenantID] = dialFailure{dsn: dsn, generation: generation, at: c.now(), err: err}
 }
 
 // install caches a freshly dialled handle, retiring the pool it replaces and
@@ -352,6 +403,7 @@ func (c *poolCache) invalidate(tenantID uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.generations[tenantID]++
+	delete(c.failures, tenantID)
 	if entry, ok := c.entries[tenantID]; ok {
 		c.removeLocked(entry)
 	}
