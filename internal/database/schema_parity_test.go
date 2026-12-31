@@ -327,10 +327,17 @@ func applyPostgresDoBody(snap *schemaSnapshot, body string) error {
 	var queries []string
 	var dynExecs []string
 	collectPlPgSQLExecQueries(parsed, &queries, &dynExecs)
-	if len(dynExecs) > 0 {
+	for _, dyn := range dynExecs {
+		// dataplane/000002_retriever.up.sql builds BM25 indexes with
+		// EXECUTE $ddl$CREATE INDEX ...$ddl$ inside a DO block. Index DDL
+		// does not change column sets, which is all this parser tracks.
+		if strings.HasPrefix(dyn, "$ddl$") && strings.HasSuffix(dyn, "$ddl$") &&
+			strings.Contains(dyn, "CREATE INDEX") {
+			continue
+		}
 		return fmt.Errorf(
 			"unsupported dynamic PL/pgSQL EXECUTE in migration DO block (%q); update schema_parity_test.go",
-			dynExecs[0],
+			dyn,
 		)
 	}
 	for _, q := range queries {

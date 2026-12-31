@@ -242,10 +242,11 @@ const detailRows = computed(() => {
       value: caps.has_vector ? t('common.yes') : t('common.no'),
     })
   }
-  if (typeof caps?.has_pg_search === 'boolean') {
+  if (caps) {
     rows.push({
       label: t('settings.dataIsolation.fullTextSupport'),
-      value: caps.has_pg_search ? t('common.yes') : t('common.no'),
+      value: caps.bm25_dialect && caps.has_bm25_index ? caps.bm25_dialect : t('common.no'),
+      mono: !!(caps.bm25_dialect && caps.has_bm25_index),
     })
   }
   if (caps?.upgrade_error) {

@@ -29,7 +29,7 @@
 
 | 引擎 | RETRIEVE_DRIVER 值 | 向量检索 | 关键词/全文 | 关键词打分 | 中文分词 | 维度管理 | 阈值下推 | 部署复杂度 | 适用场景 |
 |------|-------------------|----------|------------|-----------|---------|----------|---------|-----------|----------|
-| PostgreSQL | `postgres` | pgvector halfvec + HNSW 表达式索引 | pg_search BM25（`\|\|\|`） | BM25（优先 `paradedb.score`，兼容 `pgsearch.score`） | pg_search tokenizer | 单表混维，表达式索引按维 cast | 距离阈值 SQL 内 | 低（默认镜像内置） | 默认选择；与业务同库，事务一致 |
+| PostgreSQL | `postgres` | pgvector halfvec + HNSW 表达式索引 | pg_search BM25（`\|\|\|`）或 pg_textsearch BM25（`<@>` 有序索引扫描，自动探测方言） | BM25（pg_search 优先 `paradedb.score`、兼容 `pgsearch.score`；pg_textsearch 取 `<@>` 的负值） | pg_search tokenizer 或 PG Text Search Configuration（默认中文 `jiebacfg`） | 单表混维，表达式索引按维 cast | 距离阈值 SQL 内 | 低（默认镜像内置；pg_textsearch 需 DBA 预置扩展与配置） | 默认选择；与业务同库，事务一致 |
 | SQLite | `sqlite` | sqlite-vec vec0（cosine） | FTS5 contentless | FTS5 | 应用侧 bigram | 每维一张 vec0 虚表 | 应用侧 | 极低（内嵌） | 桌面版 / 开发 / 微型部署 |
 | Elasticsearch v8 | `elasticsearch_v8` | script_score cosineSimilarity | match（BM25） | BM25 | ES analyzer | dense_vector 单索引 | 应用侧 | 中 | 已有 ES 8 集群 |
 | Elasticsearch v7 | `elasticsearch_v7` | 不支持（Support 仅 keywords） | match（BM25） | BM25 | ES analyzer | — | — | 中 | 存量 ES 7，仅作关键词引擎，需与其他向量引擎组合 |
@@ -64,6 +64,8 @@
 ### 使用不提供 pg_search 的托管 PostgreSQL
 
 `DB_DRIVER` 决定业务数据存在哪里，`RETRIEVE_DRIVER` 决定在哪里建立和查询检索索引。托管 PostgreSQL 缺少 `pg_search` 时，可以继续用它存放业务数据，再选用上表中的独立检索引擎。
+
+如果托管实例提供 `pg_textsearch`（例如腾讯云 TencentDB for PostgreSQL），`postgres` 驱动会自动探测到第二种 BM25 方言，无需切换检索引擎，也无需改应用代码：`public.weknora_bm25` 是固定的数据库侧配置名，默认中文；调整语言只做 `ALTER TEXT SEARCH CONFIGURATION` + `REINDEX`。前置条件（预加载扩展、建 config、确认 `search_path` 含 `public`）和语言切换步骤见[腾讯云 PG 初始化与语言切换](../06-development/07-pg-textsearch-setup.md)。空间隔离存储（独立数据面）同样兼容，前提是迁移已按方言条件化。
 
 使用[标准 Compose 部署](../01-getting-started/02-installation.md)提供的 Qdrant 服务时，在 `.env` 中加入以下配置。
 

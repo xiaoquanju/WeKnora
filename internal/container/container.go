@@ -1613,13 +1613,17 @@ func initRetrieveEngineRegistry(
 	auditSink := newAuditSinkAdapter(auditSvc)
 
 	if slices.Contains(retrieveDriver, "postgres") {
-		postgresRepo := postgresRepo.NewPostgresRetrieveEngineRepository(db)
+		pgRepo := postgresRepo.NewPostgresRetrieveEngineRepository(db)
 		if err := registry.Register(
-			retriever.NewKVHybridRetrieveEngine(postgresRepo, types.PostgresRetrieverEngineType),
+			retriever.NewKVHybridRetrieveEngine(pgRepo, types.PostgresRetrieverEngineType),
 		); err != nil {
 			log.Errorf("Register postgres retrieve engine failed: %v", err)
 		} else {
 			log.Infof("Register postgres retrieve engine success")
+		}
+		if err := postgresRepo.CheckKeywordSupport(context.Background(), db); err != nil {
+			log.Errorf("PostgreSQL keyword (BM25) retrieval is unavailable; keyword and hybrid "+
+				"search will fail until this is fixed: %v", err)
 		}
 	}
 	if slices.Contains(retrieveDriver, "sqlite") {

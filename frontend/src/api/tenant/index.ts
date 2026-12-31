@@ -376,7 +376,9 @@ export interface DataPlaneConnectionConfig {
 export interface DataPlaneCapabilities {
   retriever_ready?: boolean
   has_vector?: boolean
-  has_pg_search?: boolean
+  /** 'pg_search' (ParadeDB) or 'pg_textsearch'; absent when neither is installed. */
+  bm25_dialect?: string
+  has_bm25_index?: boolean
   schema_version?: number
   schema_dirty?: boolean
   /** Set when the last schema upgrade failed; details are in the server log. */

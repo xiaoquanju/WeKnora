@@ -25,13 +25,17 @@ const (
 // DataPlaneCapabilities records what a dedicated PostgreSQL can do, as probed
 // after its migrations ran.
 type DataPlaneCapabilities struct {
-	// RetrieverReady = HasVector && HasPGSearch && schema current and clean.
+	// RetrieverReady = HasVector && BM25 dialect present && HasBM25Index &&
+	// schema current and clean.
 	RetrieverReady bool   `json:"retriever_ready,omitempty"`
 	ServerVersion  string `json:"server_version,omitempty"`
 	HasVector      bool   `json:"has_vector,omitempty"`
-	HasPGSearch    bool   `json:"has_pg_search,omitempty"`
-	SchemaVersion  uint   `json:"schema_version,omitempty"`
-	SchemaDirty    bool   `json:"schema_dirty,omitempty"`
+	// BM25Dialect is "pg_search" (ParadeDB) or "pg_textsearch"; empty when
+	// neither extension is installed.
+	BM25Dialect   string `json:"bm25_dialect,omitempty"`
+	HasBM25Index  bool   `json:"has_bm25_index,omitempty"`
+	SchemaVersion uint   `json:"schema_version,omitempty"`
+	SchemaDirty   bool   `json:"schema_dirty,omitempty"`
 	// UpgradeError is set when the last schema upgrade failed. It is a fixed
 	// message; the underlying error only goes to the server log.
 	UpgradeError string `json:"upgrade_error,omitempty"`

@@ -91,14 +91,14 @@ func TestKeywordScoreCatalogCompatibility(t *testing.T) {
 				require.NoError(t, tx.Exec(ddl).Error)
 			}
 			repo := &pgRepository{db: tx}
-			function, err := repo.resolveKeywordScoreFunction(context.Background())
+			dialect, err := repo.probeKeywordDialect(context.Background())
 			if tc.want == "" {
-				require.ErrorContains(t, err, "check pg_search extension compatibility")
-				require.Empty(t, function)
+				require.ErrorContains(t, err, "requires pg_search or pg_textsearch")
+				require.Nil(t, dialect)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, function)
+			require.Equal(t, pgSearchDialect{scoreFn: tc.want}, dialect)
 		})
 	}
 }

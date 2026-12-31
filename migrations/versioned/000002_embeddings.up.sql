@@ -15,7 +15,19 @@ BEGIN
     -- Create required extensions
     CREATE EXTENSION IF NOT EXISTS vector;
     CREATE EXTENSION IF NOT EXISTS pg_trgm;
-    CREATE EXTENSION IF NOT EXISTS pg_search;
+    -- pg_search is only available on ParadeDB. On pg_textsearch (e.g. TencentDB)
+    -- it must not be created: IF NOT EXISTS does not help when the extension is
+    -- not installed on the server at all ("extension ... is not available").
+    -- An installed pg_textsearch is the DBA's choice. It must win over a pg_search
+    -- package that merely exists on the server: both register the bm25 access
+    -- method, so CREATE EXTENSION pg_search would fail next to it.
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch') THEN
+        RAISE NOTICE '[Conditional Migration: embeddings] pg_textsearch dialect detected; skipping pg_search extension';
+    ELSIF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search') THEN
+        CREATE EXTENSION IF NOT EXISTS pg_search;
+    ELSE
+        RAISE WARNING '[Conditional Migration: embeddings] no BM25 extension available; BM25 index will be skipped';
+    END IF;
 
     -- Create embeddings table
     RAISE NOTICE '[Conditional Migration: embeddings] Creating indexes for embeddings (this may take a while)...';
@@ -39,17 +51,32 @@ BEGIN
 
     -- Create BM25 search index (check if exists first)
     IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'embeddings_search_idx') THEN
-        CREATE INDEX embeddings_search_idx ON embeddings
-        USING bm25 (id, knowledge_base_id, content, knowledge_id, chunk_id)
-        WITH (
-            key_field = 'id',
-            text_fields = '{
-                "content": {
-                  "tokenizer": {"type": "chinese_lindera"}
-                }
-            }'
-        );
-        RAISE NOTICE '[Conditional Migration: embeddings] Created BM25 index embeddings_search_idx';
+        IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search') THEN
+            CREATE INDEX embeddings_search_idx ON embeddings
+            USING bm25 (id, knowledge_base_id, content, knowledge_id, chunk_id)
+            WITH (
+                key_field = 'id',
+                text_fields = '{
+                    "content": {
+                      "tokenizer": {"type": "chinese_lindera"}
+                    }
+                }'
+            );
+            RAISE NOTICE '[Conditional Migration: embeddings] Created BM25 index embeddings_search_idx';
+        ELSIF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch')
+              AND EXISTS (
+                  SELECT 1 FROM pg_ts_config c
+                  JOIN pg_namespace n ON n.oid = c.cfgnamespace
+                  WHERE n.nspname = 'public' AND c.cfgname = 'weknora_bm25'
+              ) THEN
+            -- C2: public.weknora_bm25 is the frozen config name; language changes
+            -- are DB-side ALTER MAPPING + REINDEX, never a Go/DDL change.
+            CREATE INDEX embeddings_search_idx ON embeddings
+            USING bm25 (content) WITH (text_config = 'public.weknora_bm25');
+            RAISE NOTICE '[Conditional Migration: embeddings] Created pg_textsearch BM25 index embeddings_search_idx';
+        ELSE
+            RAISE WARNING '[Conditional Migration: embeddings] BM25 index skipped: no BM25 dialect or public.weknora_bm25 missing';
+        END IF;
     ELSE
         RAISE NOTICE '[Conditional Migration: embeddings] BM25 index embeddings_search_idx already exists';
     END IF;

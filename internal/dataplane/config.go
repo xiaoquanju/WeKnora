@@ -139,6 +139,65 @@ func ControlPlaneTablesPresent(ctx context.Context, cfg types.ConnectionConfig) 
 	return present, nil
 }
 
+// bm25Prerequisites is the catalog state that decides whether migration
+// 000002 can create embeddings_search_idx on a dedicated data plane.
+type bm25Prerequisites struct {
+	PGSearchAvailable    bool
+	TextSearchInstalled  bool
+	TextSearchConfigured bool
+	IndexExists          bool
+}
+
+// check mirrors the branches of migrations/dataplane/000002_retriever.up.sql.
+// The migration only warns when it cannot build the BM25 index, and a data
+// plane migration cannot be re-run, so the gap must be caught before it runs.
+//
+// An installed pg_textsearch is the DBA's explicit choice and wins over a
+// pg_search package that merely exists on the server: both register the bm25
+// access method, so creating pg_search next to it would fail the migration.
+func (p bm25Prerequisites) check() error {
+	switch {
+	case p.IndexExists:
+		return nil
+	case p.TextSearchInstalled && !p.TextSearchConfigured:
+		return errors.New("pg_textsearch is installed but text search configuration " +
+			"public.weknora_bm25 is missing; create it before binding the data plane")
+	case p.TextSearchInstalled, p.PGSearchAvailable:
+		return nil
+	default:
+		return errors.New("no BM25 extension: the data plane needs pg_search available, " +
+			"or pg_textsearch preloaded and created (CREATE EXTENSION pg_textsearch)")
+	}
+}
+
+// BM25Prerequisites fails when migrations would leave the data plane without
+// a BM25 index, so keyword retrieval would only break at query time.
+func BM25Prerequisites(ctx context.Context, cfg types.ConnectionConfig) error {
+	dsn, err := GORMDSN(cfg)
+	if err != nil {
+		return err
+	}
+	db, err := openProbeDB(dsn)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	var p bm25Prerequisites
+	if err := db.QueryRowContext(ctx, `
+		SELECT
+			EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search'),
+			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch'),
+			EXISTS (SELECT 1 FROM pg_ts_config c
+				JOIN pg_namespace n ON n.oid = c.cfgnamespace
+				WHERE n.nspname = 'public' AND c.cfgname = 'weknora_bm25'),
+			EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public'
+				AND indexname = 'embeddings_search_idx')
+	`).Scan(&p.PGSearchAvailable, &p.TextSearchInstalled, &p.TextSearchConfigured, &p.IndexExists); err != nil {
+		return fmt.Errorf("inspect dedicated data plane BM25 prerequisites: %w", err)
+	}
+	return p.check()
+}
+
 // GORMDSN builds the key=value DSN used by the per-tenant gorm handle.
 //
 // connect_timeout makes a dial to an unreachable tenant fail fast;
@@ -199,12 +258,16 @@ func Probe(ctx context.Context, cfg types.ConnectionConfig) (types.DataPlaneCapa
 	if err := db.PingContext(ctx); err != nil {
 		return caps, fmt.Errorf("ping dedicated data plane: %w", err)
 	}
-	var hasVector, hasPGSearch bool
+	var hasVector, hasPGSearch, hasTextSearch, hasBM25Index bool
+	// pg_indexes (not pg_index) has the indexname column.
 	if err := db.QueryRowContext(ctx, `
 		SELECT
 			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector'),
-			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')
-	`).Scan(&hasVector, &hasPGSearch); err != nil {
+			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search'),
+			EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch'),
+			EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public'
+				AND indexname = 'embeddings_search_idx')
+	`).Scan(&hasVector, &hasPGSearch, &hasTextSearch, &hasBM25Index); err != nil {
 		return caps, fmt.Errorf("inspect dedicated data plane extensions: %w", err)
 	}
 	var version string
@@ -213,8 +276,14 @@ func Probe(ctx context.Context, cfg types.ConnectionConfig) (types.DataPlaneCapa
 	}
 	caps.ServerVersion = version
 	caps.HasVector = hasVector
-	caps.HasPGSearch = hasPGSearch
-	caps.RetrieverReady = hasVector && hasPGSearch
+	caps.HasBM25Index = hasBM25Index
+	// Same precedence as the retriever's dialect detection.
+	switch {
+	case hasPGSearch:
+		caps.BM25Dialect = "pg_search"
+	case hasTextSearch:
+		caps.BM25Dialect = "pg_textsearch"
+	}
 	return caps, nil
 }
 
@@ -243,7 +312,7 @@ func Capabilities(ctx context.Context, cfg types.ConnectionConfig) (types.DataPl
 	}
 	caps.SchemaVersion = version
 	caps.SchemaDirty = dirty
-	caps.RetrieverReady = caps.HasVector && caps.HasPGSearch &&
+	caps.RetrieverReady = caps.HasVector && caps.BM25Dialect != "" && caps.HasBM25Index &&
 		version >= dataPlaneSchemaVersion && !dirty
 	return caps, nil
 }
