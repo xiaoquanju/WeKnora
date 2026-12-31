@@ -24,7 +24,6 @@ import (
 	"github.com/elastic/go-elasticsearch/v8"
 	_ "github.com/go-sql-driver/mysql" // 给 Doris (database/sql) 注册 MySQL 协议驱动
 	"github.com/milvus-io/milvus/client/v2/milvusclient"
-	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
 	"github.com/panjf2000/ants/v2"
 	"github.com/qdrant/go-client/qdrant"
 	"github.com/redis/go-redis/v9"
@@ -43,9 +42,9 @@ import (
 	elasticsearchRepoV7 "github.com/Tencent/WeKnora/internal/application/repository/retriever/elasticsearch/v7"
 	elasticsearchRepoV8 "github.com/Tencent/WeKnora/internal/application/repository/retriever/elasticsearch/v8"
 	milvusRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/milvus"
-	neo4jRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/neo4j"
 	openSearchRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/opensearch"
 	postgresRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/postgres"
+	postgresgraphRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/postgresgraph"
 	qdrantRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/qdrant"
 	sqliteRetrieverRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/sqlite"
 	tencentVectorDBRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/tencentvectordb"
@@ -174,8 +173,6 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Invoke(registerDocReaderCleanup))
 	must(container.Provide(docparser.NewImageResolver))
 	must(container.Provide(initOllamaService))
-	must(container.Provide(initNeo4jClient))
-	must(container.Invoke(registerNeo4jCleanup))
 	must(container.Provide(stream.NewStreamManagerWithRedis))
 	must(container.Invoke(registerStreamManagerCleanup))
 	logger.Debugf(ctx, "[Container] Initializing DuckDB...")
@@ -203,8 +200,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewAuthTokenRepository))
 	must(container.Provide(repository.NewSystemSettingRepository))
 	must(container.Provide(repository.NewModelCatalogRepository))
-	must(container.Provide(neo4jRepo.NewNeo4jRepository))
-	must(container.Provide(neo4jRepo.NewGraphSearchRepository))
+	must(container.Provide(initRetrieveGraphRepository))
+	must(container.Provide(initGraphSearchRepository))
 	must(container.Provide(initGraphSearchEvidenceRepository))
 	must(container.Provide(repository.NewMCPServiceRepository))
 	must(container.Provide(repository.NewMCPToolApprovalRepository))
@@ -2020,6 +2017,25 @@ func initGraphSearchEvidenceRepository(
 	return repository.NewGraphSearchEvidenceRepositoryWithRouter(db, router)
 }
 
+// The graph repositories are stateless; both graph contracts are served by the
+// same router-aware implementation, so dig provides two distinct interfaces.
+func initRetrieveGraphRepository(
+	db *gorm.DB, router dataplane.Router,
+) interfaces.RetrieveGraphRepository {
+	if types.GraphBackendRequested() && !types.GraphEnabled() {
+		logger.Warnf(context.Background(),
+			"GRAPH_BACKEND=postgres is ignored: the knowledge graph needs PostgreSQL (DB_DRIVER=%s)",
+			os.Getenv("DB_DRIVER"))
+	}
+	return postgresgraphRepo.NewRepository(db, router)
+}
+
+func initGraphSearchRepository(
+	db *gorm.DB, router dataplane.Router,
+) interfaces.GraphSearchRepository {
+	return postgresgraphRepo.NewRepository(db, router)
+}
+
 func initKnowledgeSpanRepository(
 	db *gorm.DB, router dataplane.Router,
 ) repository.KnowledgeSpanRepository {
@@ -2097,17 +2113,6 @@ func registerDocReaderCleanup(reader interfaces.DocumentReader, cleaner interfac
 			return closer.Close()
 		})
 	}
-}
-
-func registerNeo4jCleanup(driver neo4j.Driver, cleaner interfaces.ResourceCleaner) {
-	if driver == nil || cleaner == nil {
-		return
-	}
-	cleaner.RegisterWithName("Neo4j", func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), cleanupStepTimeout)
-		defer cancel()
-		return driver.Close(ctx)
-	})
 }
 
 func registerStreamManagerCleanup(streams interfaces.StreamManager, cleaner interfaces.ResourceCleaner) {
@@ -2219,47 +2224,6 @@ func initDocReaderClient(cfg *config.Config) (interfaces.DocumentReader, error) 
 func initOllamaService() (*ollama.OllamaService, error) {
 	// Get Ollama service from existing factory function
 	return ollama.GetOllamaService()
-}
-
-func initNeo4jClient() (neo4j.Driver, error) {
-	ctx := context.Background()
-	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
-		logger.Debugf(ctx, "NOT SUPPORT RETRIEVE GRAPH")
-		return nil, nil
-	}
-	uri := os.Getenv("NEO4J_URI")
-	username := os.Getenv("NEO4J_USERNAME")
-	password := os.Getenv("NEO4J_PASSWORD")
-
-	// Retry configuration
-	maxRetries := 30                 // Max retry attempts
-	retryInterval := 2 * time.Second // Wait between retries
-
-	var driver neo4j.Driver
-	var err error
-
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		driver, err = neo4j.NewDriver(uri, neo4j.BasicAuth(username, password, ""))
-		if err != nil {
-			logger.Warnf(ctx, "Failed to create Neo4j driver (attempt %d/%d): %v", attempt, maxRetries, err)
-			time.Sleep(retryInterval)
-			continue
-		}
-
-		err = driver.VerifyAuthentication(ctx, nil)
-		if err == nil {
-			if attempt > 1 {
-				logger.Infof(ctx, "Successfully connected to Neo4j after %d attempts", attempt)
-			}
-			return driver, nil
-		}
-
-		logger.Warnf(ctx, "Failed to verify Neo4j authentication (attempt %d/%d): %v", attempt, maxRetries, err)
-		driver.Close(ctx)
-		time.Sleep(retryInterval)
-	}
-
-	return nil, fmt.Errorf("failed to connect to Neo4j after %d attempts: %w", maxRetries, err)
 }
 
 // INSTALL cannot be interrupted by a Go deadline, so only startup's wait is bounded.

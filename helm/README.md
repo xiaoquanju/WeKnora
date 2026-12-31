@@ -240,7 +240,6 @@ Optional Service name overrides preserve the following defaults:
 | `postgresql.service.name` | `postgres` |
 | `redis.service.name` | `redis` |
 | `docreader.service.name` | `docreader` |
-| `neo4j.service.name` | `neo4j` (when enabled) |
 
 For example, save this as `service-names.yaml`:
 
@@ -250,7 +249,6 @@ frontend:   {service: {name: weknora-frontend}}
 postgresql: {service: {name: weknora-postgres}}
 redis:      {service: {name: weknora-redis}}
 docreader:  {service: {name: weknora-docreader}}
-neo4j:      {service: {name: weknora-neo4j}}
 ```
 
 Pass `-f service-names.yaml` alongside your other values. Names must be valid
@@ -376,7 +374,6 @@ These map to docker-compose profiles:
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `minio.enabled` | Enable MinIO storage | `false` |
-| `neo4j.enabled` | Enable Neo4j (GraphRAG) | `false` |
 | `qdrant.enabled` | Enable Qdrant vector DB | `false` |
 
 ## Security Best Practices

@@ -234,7 +234,7 @@ func (s *graphSearchService) Search(
 }
 
 // JSON tuple encoding avoids delimiter collisions; IDs survive graph reindexing
-// and never expose Neo4j element IDs or conflate same-named document instances.
+// and never expose physical graph element IDs or conflate same-named document instances.
 func graphSearchPublicID(parts ...string) string {
 	data, _ := json.Marshal(parts)
 	sum := sha256.Sum256(data)

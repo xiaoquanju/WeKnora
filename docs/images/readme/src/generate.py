@@ -321,7 +321,7 @@ ARCH = {
                   ("plug", "外部 MCP 服务", "工具 · OAuth2"), ("sources", "数据源", "飞书 · Confluence 等")],
         stores=[("PostgreSQL", "业务数据 · BM25 · pgvector"), ("Redis", "任务队列 · 流 · 限流"),
                 ("向量库", "ES · Qdrant · Milvus 等（可选）"), ("对象存储", "本地 · MinIO · COS · S3 等"),
-                ("Neo4j", "知识图谱（可选）"), ("Langfuse", "链路追踪（可选）")],
+                ("PG 图对象", "知识图谱（可选）"), ("Langfuse", "链路追踪（可选）")],
     ),
     "en": dict(
         heads=["Clients and channels", "WeKnora app", "Runtime services", "Storage"],
@@ -342,7 +342,7 @@ ARCH = {
                   ("plug", "External MCP", "Tools · OAuth2"), ("sources", "Data sources", "Feishu · Confluence …")],
         stores=[("PostgreSQL", "Data · BM25 · pgvector"), ("Redis", "Queue · streams · limits"),
                 ("Vector store", "ES · Qdrant · Milvus … (optional)"), ("Object storage", "Local · MinIO · COS · S3 …"),
-                ("Neo4j", "Knowledge graph (optional)"), ("Langfuse", "Tracing (optional)")],
+                ("PG graph", "Knowledge graph (optional)"), ("Langfuse", "Tracing (optional)")],
     ),
     "ja": dict(
         heads=["クライアントとチャネル", "WeKnora アプリ", "ランタイムサービス", "ストレージ"],
@@ -363,7 +363,7 @@ ARCH = {
                   ("plug", "外部 MCP", "ツール · OAuth2"), ("sources", "データソース", "Feishu · Confluence など")],
         stores=[("PostgreSQL", "業務データ · BM25 · pgvector"), ("Redis", "タスクキュー · ストリーム"),
                 ("ベクトル DB", "ES · Qdrant · Milvus など（任意）"), ("オブジェクト ストレージ", "ローカル · MinIO · COS · S3 など"),
-                ("Neo4j", "ナレッジグラフ（任意）"), ("Langfuse", "トレーシング（任意）")],
+                ("PG グラフ", "ナレッジグラフ（任意）"), ("Langfuse", "トレーシング（任意）")],
     ),
     "ko": dict(
         heads=["클라이언트와 채널", "WeKnora 앱", "런타임 서비스", "스토리지"],
@@ -384,7 +384,7 @@ ARCH = {
                   ("plug", "외부 MCP", "도구 · OAuth2"), ("sources", "데이터 소스", "Feishu · Confluence 등")],
         stores=[("PostgreSQL", "업무 데이터 · BM25 · pgvector"), ("Redis", "작업 큐 · 스트림"),
                 ("벡터 DB", "ES · Qdrant · Milvus 등(선택)"), ("오브젝트 스토리지", "로컬 · MinIO · COS · S3 등"),
-                ("Neo4j", "지식 그래프(선택)"), ("Langfuse", "추적(선택)")],
+                ("PG 그래프", "지식 그래프(선택)"), ("Langfuse", "추적(선택)")],
     ),
 }
 EYEBROWS = ["01 / ACCESS", "02 / WEKNORA APP", "03 / SERVICES", "04 / STORAGE"]

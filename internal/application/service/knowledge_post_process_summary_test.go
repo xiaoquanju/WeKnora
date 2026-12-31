@@ -43,7 +43,7 @@ func (r *optionalSummaryKnowledgeRepo) CompleteProcessingWithoutSubtasks(
 }
 
 func TestKnowledgePostProcessOptionalSummary(t *testing.T) {
-	t.Setenv("NEO4J_ENABLE", "true")
+	t.Setenv("GRAPH_BACKEND", "postgres")
 	for _, tt := range []struct {
 		name         string
 		summary      *bool

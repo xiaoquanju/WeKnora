@@ -289,7 +289,7 @@ func Probe(ctx context.Context, cfg types.ConnectionConfig) (types.DataPlaneCapa
 
 // dataPlaneSchemaVersion is the highest version in the data plane migration
 // group; a plane below it has no retriever tables or indexes yet.
-const dataPlaneSchemaVersion uint = 4
+const dataPlaneSchemaVersion uint = 5
 
 // Capabilities reports a consistent capability snapshot after migrations have
 // been applied. Probe alone runs against the pre-migration state, so persisting

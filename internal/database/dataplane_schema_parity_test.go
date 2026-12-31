@@ -25,6 +25,8 @@ var knowledgePlaneTables = []string{
 	"wiki_page_revisions",
 	"wiki_page_contributions",
 	"embeddings",
+	"graph_nodes",
+	"graph_edges",
 }
 
 // The data-plane migration group is a hand-maintained snapshot: nothing derives

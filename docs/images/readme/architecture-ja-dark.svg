@@ -188,7 +188,7 @@
 <text x="930.0" y="964" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP', sans-serif" font-size="17" fill="#a9b6c9">COS · S3 など</text>
 <rect x="1126.0" y="842" width="200.0" height="148" rx="12" fill="#101a2b" stroke="rgba(190,208,232,.14)" stroke-width="2"/>
 <g transform="translate(1144.0 860) scale(1.0)" fill="none" stroke="#d9a94f" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></g>
-<text x="1178.0" y="880" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP', sans-serif" font-size="21" font-weight="600" fill="#e6ecf5">Neo4j</text>
+<text x="1178.0" y="880" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP', sans-serif" font-size="21" font-weight="600" fill="#e6ecf5">PG グラフ</text>
 <text x="1144.0" y="914" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP', sans-serif" font-size="17" fill="#a9b6c9">ナレッジグラフ</text>
 <text x="1144.0" y="938" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP', sans-serif" font-size="17" fill="#a9b6c9">（任意）</text>
 <rect x="1340.0" y="842" width="200.0" height="148" rx="12" fill="#101a2b" stroke="rgba(190,208,232,.14)" stroke-width="2"/>

@@ -54,6 +54,8 @@ type schemaParityExemptions struct {
 func defaultSchemaParityExemptions() schemaParityExemptions {
 	return schemaParityExemptions{
 		PostgresOnlyTables: map[string]string{
+			"graph_nodes": "PostgreSQL knowledge graph nodes (000151); Lite keeps the graph backend disabled",
+			"graph_edges": "PostgreSQL knowledge graph edges (000151); Lite keeps the graph backend disabled",
 			"embeddings": "PostgreSQL pgvector/ParadeDB embeddings table (000002); " +
 				"SQLite Lite manages lite_embeddings and vec_embeddings_<dim> in sqliteRetrieverRepo",
 			"organization_members_pre_plan3": "Historical PostgreSQL rename backup from " +

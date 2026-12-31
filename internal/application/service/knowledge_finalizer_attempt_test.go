@@ -85,7 +85,7 @@ func (q supersedingSummaryQueue) Enqueue(task *asynq.Task, _ ...asynq.Option) (*
 }
 
 func TestPostProcessShortfallUsesResolvedParseAttempt(t *testing.T) {
-	t.Setenv("NEO4J_ENABLE", "false")
+	t.Setenv("GRAPH_BACKEND", "none")
 	ctx := context.Background()
 	service, db := newKnowledgeSharedAccessService(t, nil)
 	require.NoError(t, db.Exec(spanTrackerTestDDL).Error)

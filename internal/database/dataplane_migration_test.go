@@ -25,6 +25,7 @@ func TestDataPlaneMigrationGroupLoads(t *testing.T) {
 		"retriever",
 		"knowledge_parse_attempt",
 		"wiki_page_contributions",
+		"pg_graph",
 	}
 	version, err := src.First()
 	require.NoError(t, err)

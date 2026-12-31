@@ -187,7 +187,7 @@
 <text x="930.0" y="938" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" fill="#40536f">S3 …</text>
 <rect x="1126.0" y="842" width="200.0" height="136" rx="12" fill="#ffffff" stroke="rgba(16,31,56,.12)" stroke-width="2"/>
 <g transform="translate(1144.0 860) scale(1.0)" fill="none" stroke="#b8863b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></g>
-<text x="1178.0" y="880" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="600" fill="#101f38">Neo4j</text>
+<text x="1178.0" y="880" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="600" fill="#101f38">PG graph</text>
 <text x="1144.0" y="914" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" fill="#40536f">Knowledge graph</text>
 <text x="1144.0" y="938" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" fill="#40536f">(optional)</text>
 <rect x="1340.0" y="842" width="200.0" height="136" rx="12" fill="#ffffff" stroke="rgba(16,31,56,.12)" stroke-width="2"/>

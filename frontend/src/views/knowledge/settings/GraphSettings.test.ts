@@ -157,7 +157,7 @@ for (const embedded of [false, true]) {
     f.expectState('loading')
   })
 
-  for (const engine of ['Neo4j', 'Memgraph', ' FutureEngine ']) {
+  for (const engine of ['PostgreSQL', 'Memgraph', ' FutureEngine ']) {
     test(`${mode}: ${engine.trim()} enables graph settings`, async t => {
       const f = fixture(t, embedded)
       f.requests[0]!.resolve({ graph_database_engine: engine })
@@ -214,7 +214,7 @@ for (const embedded of [false, true]) {
     await vue.nextTick()
     f.expectState('loading')
     assert.deepEqual(f.requests.map(request => request.force), [false, true])
-    f.requests[1]!.resolve({ graph_database_engine: 'Neo4j' })
+    f.requests[1]!.resolve({ graph_database_engine: 'PostgreSQL' })
     await flush()
     f.expectState('enabled')
   })
@@ -228,7 +228,7 @@ for (const embedded of [false, true]) {
       retry()
       retry()
       assert.deepEqual(f.requests.map(request => request.force), [false, true, true])
-      f.requests[2]!.resolve({ graph_database_engine: 'Neo4j' })
+      f.requests[2]!.resolve({ graph_database_engine: 'PostgreSQL' })
       await flush()
       f.expectState('enabled')
       if (staleOutcome === 'failure') f.requests[1]!.reject(new Error('Late HTTP 500'))
