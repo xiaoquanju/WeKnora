@@ -155,7 +155,7 @@ func (r *knowledgeRepository) GetKnowledgeTags(
 	}
 	// A batch may mix shared KBs and several dedicated tenants; fan out by the
 	// tenant encoded in each ID instead of assuming the first ID.
-	groups, err := groupIDsByDataPlane(ctx, r.router, r.db, knowledgeIDs, dataplaneid.Knowledge)
+	groups, err := readIDGroups(ctx, r.router, r.db, knowledgeIDs, dataplaneid.Knowledge)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +168,9 @@ func (r *knowledgeRepository) GetKnowledgeTags(
 			Joins("JOIN knowledge_tags AS kt ON ktr.tag_id = kt.id").
 			Where("ktr.knowledge_id IN (?)", group.ids).
 			Find(&rows).Error; err != nil {
+			if skipUnavailablePlane(ctx, group.tenantID, err) {
+				continue
+			}
 			return nil, err
 		}
 		for _, row := range rows {

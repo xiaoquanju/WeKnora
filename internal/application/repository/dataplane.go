@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/dataplaneid"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -24,9 +25,24 @@ import (
 
 // idGroup is one data-plane shard of an ID-only lookup.
 type idGroup struct {
-	db       *gorm.DB
-	ids      []string
+	db  *gorm.DB
+	ids []string
+	// tenantID is the dedicated tenant that owns db; 0 is the control plane,
+	// which serves every shared tenant and every legacy ID.
 	tenantID uint64
+}
+
+// skipUnavailablePlane decides what a cross-plane read does with an error from
+// one plane. A dedicated plane's failure (disabled, unreachable, failing
+// queries) is logged and that plane contributes nothing: one workspace's
+// database must not fail a read that spans other workspaces. A control-plane
+// error is returned to the caller.
+func skipUnavailablePlane(ctx context.Context, tenantID uint64, err error) bool {
+	if tenantID == 0 {
+		return false
+	}
+	logger.Warnf(ctx, "knowledge plane of tenant %d is unavailable, skipped in this read: %v", tenantID, err)
+	return true
 }
 
 // dedicatedPlane reports whether tenantID owns a dedicated knowledge plane.
@@ -71,19 +87,47 @@ func dbForTenantSession(
 // on different databases. Legacy UUIDs (tenantID=0) stay on the control-plane
 // handle: a dedicated plane only ever holds routable IDs, so a legacy ID can
 // only belong to a shared tenant, whoever asks for it. Routable IDs resolve
-// through the router. With no router configured the repository behaves exactly
-// as before.
+// through the router; every shared tenant lands in the one control-plane group,
+// so N shared tenants still cost one query. With no router configured the
+// repository behaves exactly as before.
 //
 // A tenant decoded from an ID the caller cannot reach (see
 // DataPlaneRouter.ForRoutedTenant) is dropped from the result: its IDs behave
 // exactly like rows that do not exist, so a crafted ID neither opens that pool
 // nor reveals whether the row exists.
+//
+// A dedicated plane that cannot be opened fails the call; batch reads use
+// readIDGroups instead.
 func groupIDsByDataPlane(
 	ctx context.Context,
 	router interfaces.DataPlaneRouter,
 	control *gorm.DB,
 	ids []string,
 	kind dataplaneid.Kind,
+) ([]idGroup, error) {
+	return groupIDs(ctx, router, control, ids, kind, false)
+}
+
+// readIDGroups is groupIDsByDataPlane for batch reads: a dedicated plane that
+// cannot be opened is logged and left out, so its IDs read as missing instead
+// of failing the rows that live elsewhere.
+func readIDGroups(
+	ctx context.Context,
+	router interfaces.DataPlaneRouter,
+	control *gorm.DB,
+	ids []string,
+	kind dataplaneid.Kind,
+) ([]idGroup, error) {
+	return groupIDs(ctx, router, control, ids, kind, true)
+}
+
+func groupIDs(
+	ctx context.Context,
+	router interfaces.DataPlaneRouter,
+	control *gorm.DB,
+	ids []string,
+	kind dataplaneid.Kind,
+	skipUnavailable bool,
 ) ([]idGroup, error) {
 	if router == nil || len(ids) == 0 {
 		return []idGroup{{db: control, ids: ids}}, nil
@@ -99,20 +143,42 @@ func groupIDsByDataPlane(
 	}
 	sort.Slice(tenantIDs, func(i, j int) bool { return tenantIDs[i] < tenantIDs[j] })
 
-	groups := make([]idGroup, 0, len(tenantIDs))
+	index := make(map[uint64]int)
+	var groups []idGroup
+	add := func(key uint64, db *gorm.DB, groupIDs []string) {
+		at, ok := index[key]
+		if !ok {
+			at = len(groups)
+			index[key] = at
+			groups = append(groups, idGroup{db: db, tenantID: key})
+		}
+		groups[at].ids = append(groups[at].ids, groupIDs...)
+	}
 	for _, tenantID := range tenantIDs {
-		db := control
-		if tenantID != 0 {
-			var err error
-			db, err = router.ForRoutedTenant(ctx, tenantID)
-			if errors.Is(err, interfaces.ErrDataPlaneTenantNotReachable) {
+		if tenantID == 0 {
+			add(0, control, byTenant[0])
+			continue
+		}
+		db, err := router.ForRoutedTenant(ctx, tenantID)
+		if errors.Is(err, interfaces.ErrDataPlaneTenantNotReachable) {
+			continue
+		}
+		dedicated, modeErr := dedicatedPlane(ctx, router, tenantID)
+		if modeErr != nil {
+			return nil, modeErr
+		}
+		if err != nil {
+			if dedicated && skipUnavailable {
+				skipUnavailablePlane(ctx, tenantID, err)
 				continue
 			}
-			if err != nil {
-				return nil, fmt.Errorf("resolve data plane for tenant %d: %w", tenantID, err)
-			}
+			return nil, fmt.Errorf("resolve data plane for tenant %d: %w", tenantID, err)
 		}
-		groups = append(groups, idGroup{db: db, ids: byTenant[tenantID], tenantID: tenantID})
+		if !dedicated {
+			add(0, control, byTenant[tenantID])
+			continue
+		}
+		add(tenantID, db, byTenant[tenantID])
 	}
 	return groups, nil
 }
@@ -181,8 +247,10 @@ func dbForKnowledgeBaseSession(
 	return db.WithContext(ctx)
 }
 
-// knowledgeBasePlanes groups kbIDs by the plane that owns them, preserving the
-// first-seen order of planes so a single-plane call issues exactly one query.
+// knowledgeBasePlanes groups kbIDs by the plane that owns them for a read,
+// preserving the first-seen order of planes so a single-plane call issues
+// exactly one query. A dedicated plane that cannot be opened is logged and its
+// KBs are left out (see skipUnavailablePlane).
 func knowledgeBasePlanes(
 	ctx context.Context, router interfaces.DataPlaneRouter, control *gorm.DB, kbIDs []string,
 ) ([]idGroup, error) {
@@ -196,6 +264,14 @@ func knowledgeBasePlanes(
 		if errors.Is(err, interfaces.ErrDataPlaneTenantNotReachable) {
 			// Unreachable KBs contribute nothing, like KBs that do not exist.
 			continue
+		}
+		if err != nil && tenantID != 0 {
+			// The owner resolved, so the error came from opening its plane;
+			// a dedicated one is skipped, anything else is a control-plane error.
+			if dedicated, modeErr := dedicatedPlane(ctx, router, tenantID); modeErr == nil && dedicated {
+				skipUnavailablePlane(ctx, tenantID, err)
+				continue
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("resolve data plane for knowledge base %s: %w", kbID, err)

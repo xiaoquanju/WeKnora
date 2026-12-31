@@ -450,7 +450,7 @@ func (r *knowledgeRepository) GetKnowledgeBatchByIDOnly(
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	groups, err := groupIDsByDataPlane(ctx, r.router, r.db, ids, dataplaneid.Knowledge)
+	groups, err := readIDGroups(ctx, r.router, r.db, ids, dataplaneid.Knowledge)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +458,9 @@ func (r *knowledgeRepository) GetKnowledgeBatchByIDOnly(
 	for _, group := range groups {
 		var found []*types.Knowledge
 		if err := group.db.WithContext(ctx).Where("id IN ?", group.ids).Find(&found).Error; err != nil {
+			if skipUnavailablePlane(ctx, group.tenantID, err) {
+				continue
+			}
 			return nil, err
 		}
 		knowledge = append(knowledge, found...)
@@ -1231,8 +1234,11 @@ func (r *knowledgeRepository) SearchKnowledge(
 
 // SearchKnowledgeInScopes searches knowledge items by keyword within the given (tenant_id, kb_id) scopes (e.g. own + shared KBs).
 //
-// Scopes may span tenants, and each tenant's documents live on its own plane, so
-// the search fans out per tenant and merges the ordered windows in memory.
+// Scopes may span tenants on different planes. Every shared tenant's documents
+// sit on the control plane and are searched by one query; each dedicated
+// tenant's plane is searched on its own, and the ordered windows are merged in
+// memory. A dedicated plane that cannot answer is logged and contributes
+// nothing, so one workspace's database cannot fail the whole search.
 func (r *knowledgeRepository) SearchKnowledgeInScopes(
 	ctx context.Context,
 	scopes []types.KnowledgeSearchScope,
@@ -1243,41 +1249,78 @@ func (r *knowledgeRepository) SearchKnowledgeInScopes(
 	if len(scopes) == 0 {
 		return nil, false, 0, nil
 	}
-
-	var tenantOrder []uint64
-	byTenant := make(map[uint64][]string, len(scopes))
+	kbIDs := make([]string, 0, len(scopes))
+	scopeTenant := make(map[string]uint64, len(scopes))
 	for _, s := range scopes {
-		if _, ok := byTenant[s.TenantID]; !ok {
-			tenantOrder = append(tenantOrder, s.TenantID)
+		if _, ok := scopeTenant[s.KBID]; !ok {
+			kbIDs = append(kbIDs, s.KBID)
 		}
-		byTenant[s.TenantID] = append(byTenant[s.TenantID], s.KBID)
+		scopeTenant[s.KBID] = s.TenantID
+	}
+	// A scope only counts when its KB is a document KB of the scope's tenant.
+	var kbs []struct {
+		ID       string `gorm:"column:id"`
+		Name     string `gorm:"column:name"`
+		TenantID uint64 `gorm:"column:tenant_id"`
+	}
+	if err := r.db.WithContext(ctx).Table("knowledge_bases").
+		Select("id", "name", "tenant_id").
+		Where("id IN ? AND type = ?", kbIDs, types.KnowledgeBaseTypeDocument).
+		Scan(&kbs).Error; err != nil {
+		return nil, false, 0, err
+	}
+	names := make(map[string]string, len(kbs))
+	owner := make(map[string]uint64, len(kbs))
+	valid := make([]string, 0, len(kbs))
+	for _, kb := range kbs {
+		if scopeTenant[kb.ID] != kb.TenantID {
+			continue
+		}
+		names[kb.ID], owner[kb.ID] = kb.Name, kb.TenantID
+		valid = append(valid, kb.ID)
+	}
+	if len(valid) == 0 {
+		return nil, false, 0, nil
+	}
+	planes, err := knowledgeBasePlanes(ctx, r.router, r.db, valid)
+	if err != nil {
+		return nil, false, 0, err
 	}
 
 	var total int64
 	var merged []types.Knowledge
 	window := offset + limit + 1
-	for _, tenantID := range tenantOrder {
-		names, err := r.documentKnowledgeBases(ctx, tenantID, byTenant[tenantID])
-		if err != nil {
-			return nil, false, 0, err
+	for _, plane := range planes {
+		tenantSet := make(map[uint64]struct{})
+		tenants := make([]uint64, 0, 1)
+		for _, kbID := range plane.ids {
+			if _, ok := tenantSet[owner[kbID]]; !ok {
+				tenantSet[owner[kbID]] = struct{}{}
+				tenants = append(tenants, owner[kbID])
+			}
 		}
-		if len(names) == 0 {
-			continue
-		}
-		kbIDs := make([]string, 0, len(names))
-		for id := range names {
-			kbIDs = append(kbIDs, id)
-		}
-		query := searchKnowledgeQuery(r.dbFor(ctx, tenantID), tenantID, kbIDs, keyword, fileTypes)
+		query := applyKnowledgeSearchFilters(
+			plane.db.Table("knowledges").
+				Where("knowledges.tenant_id IN ?", tenants).
+				Where("knowledges.knowledge_base_id IN ?", plane.ids).
+				Where("knowledges.deleted_at IS NULL"),
+			keyword, fileTypes,
+		)
 		var groupTotal int64
 		if err := query.Session(&gorm.Session{}).Count(&groupTotal).Error; err != nil {
+			if skipUnavailablePlane(ctx, plane.tenantID, err) {
+				continue
+			}
+			return nil, false, 0, err
+		}
+		var rows []types.Knowledge
+		if err := query.Order("knowledges.created_at DESC").Limit(window).Scan(&rows).Error; err != nil {
+			if skipUnavailablePlane(ctx, plane.tenantID, err) {
+				continue
+			}
 			return nil, false, 0, err
 		}
 		total += groupTotal
-		var rows []types.Knowledge
-		if err := query.Order("knowledges.created_at DESC").Limit(window).Scan(&rows).Error; err != nil {
-			return nil, false, 0, err
-		}
 		for i := range rows {
 			rows[i].KnowledgeBaseName = names[rows[i].KnowledgeBaseID]
 		}

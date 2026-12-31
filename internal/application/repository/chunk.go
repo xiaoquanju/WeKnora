@@ -187,7 +187,7 @@ func (r *chunkRepository) ListChunksByID(
 
 // ListChunksByIDOnly retrieves multiple chunks by their IDs without tenant filter (for shared KB resolution).
 func (r *chunkRepository) ListChunksByIDOnly(ctx context.Context, ids []string) ([]*types.Chunk, error) {
-	groups, err := groupIDsByDataPlane(ctx, r.router, r.db, ids, dataplaneid.Chunk)
+	groups, err := readIDGroups(ctx, r.router, r.db, ids, dataplaneid.Chunk)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +198,9 @@ func (r *chunkRepository) ListChunksByIDOnly(ctx context.Context, ids []string) 
 	for _, group := range groups {
 		var found []*types.Chunk
 		if err := group.db.WithContext(ctx).Where("id IN ?", group.ids).Find(&found).Error; err != nil {
+			if skipUnavailablePlane(ctx, group.tenantID, err) {
+				continue
+			}
 			return nil, err
 		}
 		chunks = append(chunks, found...)
@@ -208,7 +211,7 @@ func (r *chunkRepository) ListChunksByIDOnly(ctx context.Context, ids []string) 
 // ListChunkEvidenceByIDOnly validates graph references without loading content.
 // Find retains Chunk's default soft-delete scope; the caller checks KB access.
 func (r *chunkRepository) ListChunkEvidenceByIDOnly(ctx context.Context, ids []string) ([]*types.Chunk, error) {
-	groups, err := groupIDsByDataPlane(ctx, r.router, r.db, ids, dataplaneid.Chunk)
+	groups, err := readIDGroups(ctx, r.router, r.db, ids, dataplaneid.Chunk)
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +224,9 @@ func (r *chunkRepository) ListChunkEvidenceByIDOnly(ctx context.Context, ids []s
 		if err := group.db.WithContext(ctx).
 			Select("id, knowledge_base_id, knowledge_id, is_enabled").
 			Where("id IN ?", group.ids).Find(&found).Error; err != nil {
+			if skipUnavailablePlane(ctx, group.tenantID, err) {
+				continue
+			}
 			return nil, err
 		}
 		chunks = append(chunks, found...)
@@ -478,7 +484,7 @@ func (r *chunkRepository) ListChunksByParentIDsOnly(
 	if len(parentIDs) == 0 {
 		return nil, nil
 	}
-	groups, err := groupIDsByDataPlane(ctx, r.router, r.db, parentIDs, dataplaneid.Chunk)
+	groups, err := readIDGroups(ctx, r.router, r.db, parentIDs, dataplaneid.Chunk)
 	if err != nil {
 		return nil, err
 	}
@@ -491,6 +497,9 @@ func (r *chunkRepository) ListChunksByParentIDsOnly(
 		if err := group.db.WithContext(ctx).
 			Where("parent_chunk_id IN ?", group.ids).
 			Find(&found).Error; err != nil {
+			if skipUnavailablePlane(ctx, group.tenantID, err) {
+				continue
+			}
 			return nil, err
 		}
 		chunks = append(chunks, found...)

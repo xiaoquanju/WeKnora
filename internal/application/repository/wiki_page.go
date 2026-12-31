@@ -1849,6 +1849,9 @@ func (r *wikiPageRepository) SearchAcross(
 	for _, plane := range planes {
 		found, err := r.searchAcrossPlane(plane.db, plane.ids, query, limit)
 		if err != nil {
+			if skipUnavailablePlane(ctx, plane.tenantID, err) {
+				continue
+			}
 			return nil, err
 		}
 		ranked = append(ranked, found...)
